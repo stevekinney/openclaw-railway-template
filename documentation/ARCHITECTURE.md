@@ -41,18 +41,15 @@ The image extends the pinned OpenClaw release with the reviewed capture and acti
 - `scripts/sidecar.mjs` runs `tailscaled` and relays Railway's health check
   (below).
 - `tailscale` and `tailscaled`, copied from the pinned
-  `tailscale/tailscale:v1.104.1` image in a multi-stage build. Dependabot tracks
+  `tailscale/tailscale:v1.104.7` image in a multi-stage build. Dependabot tracks
   that `FROM` line along with OpenClaw's.
 - `scripts/as-node.sh`, plus `openclaw` and `brew` wrappers built on it, run
-  commands as `node` with its environment (`HOME` and tools on the volume). The
-  entrypoint starts the Gateway and the sidecar with it, and in a root
-  `railway ssh` shell it keeps operator commands from leaving root-owned state.
-  Root's own `HOME` and `PATH` stay off the volume, and every program root runs
-  is named by absolute path, so nothing the agent writes there runs as root.
+  commands typed in a root `railway ssh` shell as `node`, so operator commands
+  cannot leave root-owned state.
 - `config/openclaw.seed.json` is the baseline config (below).
 - A pinned baseline of skill tools (`gh`, `gog`, Claude Code, Codex, `jq`,
-  `tmux`), ImageMagick for HEIC photos, and a Homebrew seed, with node's `HOME`
-  on the volume so logins and updates persist. See [TOOLS.md](TOOLS.md).
+  `tmux`), ImageMagick for HEIC photos, and a Homebrew seed, with `HOME` on the
+  volume so logins and updates persist. See [TOOLS.md](TOOLS.md).
 
 After the privilege drop, everything runs as `node` (uid 1000):
 
@@ -90,9 +87,6 @@ stops the container so that happens.
    through a mode-600 temporary file (never on the command line, where `ps`
    would show it), then delete the file. If it is already logged in, the key is
    not used. Then unset `TS_AUTHKEY`.
-   If the last Gateway was killed and left state locks under
-   `/data/.openclaw/tmp` renewed in the last 95 seconds, wait for them to
-   expire; OpenClaw would otherwise exit on them.
 6. `exec setpriv` → `node` user → `tini` → OpenClaw's `docker-entrypoint.mjs`,
    which runs full Doctor repair under exclusive state ownership when the image activation receipt is absent or mismatched, then `execve`s the Gateway with `--bind loopback --tailscale serve --auth token`. A matching private receipt takes the original Gateway command directly through its normal state admission checks.
 7. The Gateway claims Tailscale Serve (HTTPS on 443 of the node's MagicDNS name,
@@ -113,7 +107,7 @@ can't run unattended at first boot either. A one-time seed is the smallest fix
 that keeps OpenClaw's clobbered-config safety check enabled; the alternative,
 `gateway --allow-unconfigured`, would disable that check permanently.
 
-The seed contains infrastructure settings and explicitly pins OpenClaw's existing heartbeat DM default:
+The seed contains only infrastructure settings:
 
 | Key | Value | Why |
 | --- | --- | --- |
@@ -124,29 +118,22 @@ The seed contains infrastructure settings and explicitly pins OpenClaw's existin
 | `gateway.auth.rateLimit` | 10 failures / 60 s, 5-minute lockout | Failed-auth limiting per client and scope. |
 | `gateway.terminal.enabled` | `false` | The operator terminal is a host shell inheriting the Gateway environment (including secrets). Enable it deliberately if you want it. |
 | `gateway.nodes.pairing.sshVerify` | `false` | Disables SSH-verified node auto-approval; every node is approved by hand. |
-| `agents.defaults.heartbeat.directPolicy` | `allow` | Makes the existing permissive DM default explicit without selecting a delivery destination. |
 
 There is no `gateway.publicOrigin` and no device-pair `publicUrl`: with managed
 Serve, OpenClaw knows its own address. Browser loads from the `.ts.net` name are
 private same-origin requests, and `openclaw qr` advertises the Serve URL.
-Tools, channel allowlists, heartbeat destinations, and explicit heartbeat policy overrides remain the operator's choice; see [SECURITY.md](SECURITY.md). The seed applies only on first boot and never overwrites an existing configuration.
+Tools, channel allowlists, and heartbeat automations remain the operator's choice. OpenClaw 2026.11 retired `agents.*.heartbeat` configuration; Doctor converts an existing one into an editable automation on first activation; see [SECURITY.md](SECURITY.md). The seed applies only on first boot and never overwrites an existing configuration.
 
 ## The sidecar
 
-`scripts/sidecar.mjs` is about 70 lines with up to three jobs (the third is opt-in):
+`scripts/sidecar.mjs` is about 40 lines with two jobs:
 
 1. **Run `tailscaled`.** Userspace networking (Railway grants no TUN device or
    `NET_ADMIN`), as `node`, state in `/data/tailscale`, socket at the CLI's
    default path so `tailscale` and OpenClaw need no flags. If `tailscaled` exits,
    the sidecar sends SIGTERM to PID 1 (`tini`), the Gateway shuts down cleanly,
    and the container stops, so Railway restarts Tailscale and the Gateway
-   together (≈2 s, verified). Once the Gateway answers `/startupz`, the sidecar
-   logs `ready` with the dashboard address, then checks every minute that
-   Tailscale is still logged in. After three minutes logged out (an expired
-   node key, a machine removed in the admin console), it restarts the container
-   if `TS_AUTHKEY` is set, so the entrypoint logs back in; otherwise it logs what
-   to do every 30 minutes. No request to `PORT` can stop the sidecar: malformed
-   requests are answered, and unexpected errors are logged.
+   together (≈2 s, verified).
 2. **Relay the deploy health check.** Railway's check comes in over the
    container's network and can't reach a loopback-only Gateway, and OpenClaw has
    no separate probe port. The relay listens on `PORT` (8080) and forwards only

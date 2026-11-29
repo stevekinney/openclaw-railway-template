@@ -17,7 +17,7 @@ with Railway Infrastructure as Code (`.railway/railway.ts`).
 
 ## How it works
 
-- **OpenClaw 2026.10.5**, the official image pinned by digest. Upgrading OpenClaw
+- **OpenClaw 2026.11.11**, the official image pinned by digest. Upgrading OpenClaw
   means changing one `FROM` line.
 - **The Gateway is the main process.** No setup server or reverse proxy. A
   short entrypoint prepares the volume, logs Tailscale in on first boot, and

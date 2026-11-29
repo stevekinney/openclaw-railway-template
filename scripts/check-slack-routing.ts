@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
@@ -65,6 +65,7 @@ export function verifyCompositionLock(
   before: { environment: string | null; application: unknown },
   after: { environment: string | null; application: unknown },
   manifest: unknown,
+  retainedPluginDependencies?: ReadonlyMap<string, ReadonlySet<string>>,
 ): void {
   assert.equal(after.environment, before.environment, "Composition changed the package-manager document");
   const original = object(before.application, "original application lock");
@@ -93,7 +94,18 @@ export function verifyCompositionLock(
   const originalDependencies = object(originalRoot.dependencies ?? {}, "original dependencies");
   const composedDependencies = object(composedRoot.dependencies, "composed dependencies");
   const additions = Object.keys(composedDependencies).filter((name) => !Object.hasOwn(originalDependencies, name));
-  assert.deepStrictEqual(additions.toSorted(), COMPOSED_DEPENDENCIES.toSorted(), "Composition changed unexpected root additions");
+  if (retainedPluginDependencies === undefined) {
+    assert.deepStrictEqual(additions.toSorted(), COMPOSED_DEPENDENCIES.toSorted(), "Composition changed unexpected root additions");
+  } else {
+    // Upstream's Docker prune composes every retained excluded plugin. The six image
+    // plugins must still be composed; any other addition must be a declared runtime
+    // dependency of a retained plugin with the same specifier.
+    for (const name of COMPOSED_DEPENDENCIES) assert(additions.includes(name), `Composition omitted ${name}`);
+    for (const name of additions) {
+      const specifier = object(composedDependencies[name], `added dependency ${name}`).specifier;
+      assert(retainedPluginDependencies.get(name)?.has(String(specifier)), `Composition changed unexpected root addition ${name}@${String(specifier)}`);
+    }
+  }
   for (const [name, entry] of Object.entries(originalDependencies)) {
     assert.deepStrictEqual(composedDependencies[name], entry, `Composition changed existing dependency ${name}`);
   }
@@ -131,15 +143,44 @@ export async function composeSourceLockfile(root: string): Promise<void> {
   const plugins = [...BUNDLED_PLUGIN_IDS];
   const beforeLock = readLock();
   const composedLock = structuredClone(beforeLock);
-  const cleanup = await preparePackageBundledPlugins(root, plugins, (error: Error) => {
-    throw error;
-  });
+  // OpenClaw 2026.11's Docker prune composes retained excluded plugins into the
+  // root manifest itself. Compose here only when that has not happened, and never
+  // accept a partial composition.
+  const { collectRootPackageExcludedExtensionDirs } = await import(pathToFileURL(join(root, "scripts/lib/root-package-bundled-plugin-excludes.mjs")).href);
+  const excluded: Set<string> = collectRootPackageExcludedExtensionDirs({ cwd: root });
+  const pending = plugins.filter((pluginId) => excluded.has(pluginId));
+  assert(pending.length === 0 || pending.length === plugins.length, `The root manifest composed only some selected plugins; still excluded: ${pending.join(", ")}`);
+  const cleanup = pending.length > 0
+    ? await preparePackageBundledPlugins(root, plugins, (error: Error) => {
+        throw error;
+      })
+    : async () => {};
   try {
     const manifest = readObject(join(root, "package.json"));
-    composeLockfileRootImporter(composedLock.application, manifest, plugins);
-    verifyCompositionLock(beforeLock, composedLock, manifest);
+    let importerPlugins: string[] = plugins;
+    let retainedPluginDependencies: Map<string, Set<string>> | undefined;
+    if (pending.length === 0) {
+      const importers = object(object(composedLock.application, "pnpm lockfile").importers, "importers");
+      importerPlugins = readdirSync(join(root, "dist/extensions"))
+        .filter((pluginId) => pluginId !== "node_modules" && Object.hasOwn(importers, `extensions/${pluginId}`))
+        .toSorted();
+      for (const pluginId of plugins) assert(importerPlugins.includes(pluginId), `The retained distribution lost ${pluginId}`);
+      retainedPluginDependencies = new Map();
+      for (const pluginId of importerPlugins) {
+        const pluginManifest = readObject(join(root, "extensions", pluginId, "package.json"));
+        for (const section of ["dependencies", "optionalDependencies"]) {
+          for (const [name, specifier] of Object.entries(object(pluginManifest[section] ?? {}, `${pluginId} ${section}`))) {
+            const specifiers = retainedPluginDependencies.get(name) ?? new Set<string>();
+            specifiers.add(String(specifier));
+            retainedPluginDependencies.set(name, specifiers);
+          }
+        }
+      }
+    }
+    composeLockfileRootImporter(composedLock.application, manifest, importerPlugins);
+    verifyCompositionLock(beforeLock, composedLock, manifest, retainedPluginDependencies);
     writeLock(composedLock);
-    verifyCompositionLock(beforeLock, readLock(), manifest);
+    verifyCompositionLock(beforeLock, readLock(), manifest, retainedPluginDependencies);
   } catch (error) {
     await cleanup();
     throw error;
@@ -209,18 +250,18 @@ export function verifyRuntimeMetadata(root: string, patch: string): void {
 /** Check dependencies that are copied into the final runtime image. */
 function verifyRuntimeDependencies(root: string): void {
   const require = createRequire(join(root, "package.json"));
-  assert.equal(packageVersion(require, "zod"), "4.6.6", "The host Zod dependency must include the approved security fix.");
+  assert.equal(packageVersion(require, "zod"), "4.6.7", "The host Zod dependency must include the approved security fix.");
   assert.equal(packageVersion(require, "undici"), "8.12.3", "The host Undici dependency must include the approved security fixes.");
   const expressRequire = createRequire(packageManifestPath(require, "express"));
-  assert.equal(packageVersion(expressRequire, "qs"), "6.16.1", "The Express qs dependency must include the approved security fix.");
+  assert.equal(packageVersion(expressRequire, "qs"), "6.17.1", "The Express qs dependency must include the approved security fix.");
   assert.equal(packageVersion(expressRequire, "body-parser"), "2.4.0", "The Express body-parser dependency must include the approved security fix.");
   const markdownRequire = createRequire(join(root, "packages/markdown-core/package.json"));
   assert.equal(packageVersion(markdownRequire, "markdown-it"), "15.0.3", "The Markdown core dependency must include the approved security fixes.");
   const mermaidRendererRequire = createRequire(join(root, "packages/mermaid-renderer/package.json"));
   assert.equal(packageVersion(mermaidRendererRequire, "dompurify"), "3.4.17", "The Mermaid renderer DOMPurify dependency must include the approved security fixes.");
-  const mermaidRequire = createRequire(packageManifestPath(mermaidRendererRequire, "mermaid"));
-  assert.equal(packageVersion(mermaidRequire, "dompurify"), "3.4.17", "The Mermaid DOMPurify dependency must include the approved security fixes.");
-  assert.equal(packageVersion(mermaidRequire, "katex"), "0.18.2", "The Mermaid KaTeX dependency must include the approved security fix.");
+  // OpenClaw 2026.11 renders diagrams with pele instead of mermaid, which removed the
+  // nested DOMPurify and KaTeX copies. Refuse an image where that dependency returns.
+  assert.throws(() => mermaidRendererRequire.resolve("mermaid"), "The Mermaid renderer must not reintroduce the unreviewed mermaid dependency tree.");
 }
 
 /** Check source-only UI dependencies in the builder before the UI is bundled. */
