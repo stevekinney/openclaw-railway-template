@@ -167,15 +167,18 @@ RUN set -eu; \
 # the previous version from the mirror, so an exact pin would eventually break
 # every build. Debian trixie ships ImageMagick 7 (`magick`, which OpenClaw's
 # image processor tries first) and moves libheif's HEVC decoder into its own
-# plugin package, which --no-install-recommends would otherwise skip. (The grep
-# fails the build if ImageMagick can't read HEIC, so the pipe needs no pipefail.)
+# plugin package, which --no-install-recommends would otherwise skip. The build
+# fails if ImageMagick can't read HEIC; ImageMagick 7 lists HEIC with or without
+# the native-blob `*` marker.
 # hadolint ignore=DL3008,DL4006
 RUN apt-get update \
  && apt-get install -y --no-install-recommends jq tmux procps file imagemagick libheif1 libheif-plugin-libde265 \
  && rm -rf /var/lib/apt/lists/* \
  && jq --version \
  && tmux -V \
- && magick -list format | grep -E "^ *HEIC[*] +HEIC +r"
+ && magick -list format > /tmp/imagemagick-formats \
+ && { grep -E "^ *HEIC[*]? +HEIC +r" /tmp/imagemagick-formats || { grep -i heic /tmp/imagemagick-formats; magick -list delegate | grep -i heic; exit 1; }; } \
+ && rm /tmp/imagemagick-formats
 
 # gog, the Google Workspace CLI for the gog skill. Pinned release, verified
 # against the project's published checksums.
