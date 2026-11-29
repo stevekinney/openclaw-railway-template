@@ -131,7 +131,9 @@ tailscale_field() {
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
   log "source regressions"
-  docker build --progress=plain --target openclaw-source-tests .
+  # Cross-device capture tests use /dev/shm as a second filesystem, and OpenClaw
+  # refuses plugin captures with less than 512 MiB free; Docker's default is 64 MiB.
+  docker build --progress=plain --shm-size=1g --target openclaw-source-tests .
   pass "the source regressions pass"
   log "build"
   docker build --progress=plain -t "$image" .
@@ -324,7 +326,7 @@ check "the Tailscale machine name defaults to openclaw" \
 check "the image turns a display name into a machine name (My Gateway -> my-gateway)" \
   '[ "$(docker exec "$gateway" node /usr/local/lib/openclaw-railway/tailscale-hostname.mjs "My Gateway")" = my-gateway ]'
 check "the display-name patch is applied to OpenClaw's machine-name fallback" \
-  'docker exec "$gateway" sh -c "grep -l OPENCLAW_MACHINE_DISPLAY_NAME /app/dist/machine-name-*.mjs"'
+  'docker exec "$gateway" sh -c "grep -rl --include=*.js --include=*.mjs --exclude-dir=node_modules --exclude-dir=extensions OPENCLAW_MACHINE_DISPLAY_NAME /app/dist"'
 check "HOME is on the volume in a root shell too" '[ "$(docker exec "$gateway" sh -c "echo \$HOME")" = /data/home ]'
 docker exec "$gateway" as-node sh -c 'echo kept > "$HOME/persist-check"'
 gateway_cli config set gateway.controlUi.communityInvite false >/dev/null 2>&1

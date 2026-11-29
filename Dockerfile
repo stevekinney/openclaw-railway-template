@@ -1,24 +1,25 @@
 # syntax=docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
 
-FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS runtime-node
+FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS runtime-node
 
 # Tailscale runs inside this container, next to the Gateway; only its two
 # binaries are taken from the official image. Dependabot tracks this pin.
-FROM tailscale/tailscale:v1.102.5@sha256:c507f3a2a6ab1cabd8d809b98edeb41edbd5c3fb6ad9632ffd098b4c7d0b4065 AS tailscale
+FROM tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4 AS tailscale
 
-# The release supplies the base image and existing plugin selection.
-FROM ghcr.io/openclaw/openclaw:2026.10.5@sha256:f40d1e66fd14d8c5b49c832f4100f83b53fdc01f5108f7db11de38fd0ee6dbe5 AS openclaw-release
+# The release supplies the base image and existing plugin selection. Its
+# dist/extensions also holds shared node_modules; only package directories are plugins.
+FROM ghcr.io/openclaw/openclaw:2026.11.11@sha256:e95d5738f09fb8b84f3be0d2622325d4cbf8ff6bfbb0ff5b737bb3a6bb969fa6 AS openclaw-release
 
 # Rebuild the pinned release with the reviewed cold-capture engine fix. Keep the
 # patch tied to this source revision; an upstream upgrade must revalidate it.
-FROM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS bun
-FROM node:24-bookworm@sha256:64af3819f9275802414d7cdc38c27e9d82bd564dec4d4da87d008255d36c63b4 AS openclaw-source
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
+FROM node:24.22.1-trixie@sha256:e8bc2eedd0e82fb45a4d9a68aff03d1fbe478fc5794a67d7dc06b72a2caaa2ec AS openclaw-source
 WORKDIR /app
-ENV GIT_COMMIT=1b58cb9a1b4f4353e1add63c8506db4d890962e8 \
+ENV GIT_COMMIT=a257c0f4d6bcc313d116427963d884add5aad17f \
     OPENCLAW_RUN_NODE_SKIP_DTS_BUILD=1 \
     OPENCLAW_PREFER_PNPM=1 \
     OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB=4352
-ADD --checksum=sha256:3f3f54c80914d8de5f5370ec417cece495d9dd9a2d329b36b63764bafa80d2c7 https://codeload.github.com/openclaw/openclaw/tar.gz/1b58cb9a1b4f4353e1add63c8506db4d890962e8 /tmp/openclaw-source.tar.gz
+ADD --checksum=sha256:203289394d6aa14aad6fbe06ca57ab03a7c58294011d8a02b5880675b6f84323 https://codeload.github.com/openclaw/openclaw/tar.gz/a257c0f4d6bcc313d116427963d884add5aad17f /tmp/openclaw-source.tar.gz
 RUN tar -xzf /tmp/openclaw-source.tar.gz --strip-components=1 -C /app \
  && rm /tmp/openclaw-source.tar.gz \
  && corepack enable
@@ -27,7 +28,7 @@ COPY --from=openclaw-release /app/dist/build-info.json /tmp/release-build-info.j
 COPY scripts/check-slack-routing.ts /tmp/check-slack-routing.ts
 RUN node /tmp/check-slack-routing.ts identity /app /tmp/release-build-info.json
 COPY scripts/openclaw-plugin-capture.patch /tmp/openclaw-plugin-capture.patch
-ADD --checksum=sha256:1d572eb84e2a12c88c23848a97238bb18ad4a131f395aff9b3f57b3e3a42cb3f https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/ee274d16a87536b97770260fa17f08ee7e80af68/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
+ADD --checksum=sha256:54e23a8427f496fc57c0369f797f4d2978dc66e6a4c1ec7ce09022fa52451b04 https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/8a0243b47c213ab2723a378216f656372b78d894/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
 RUN git apply --check /tmp/openclaw-plugin-capture.patch \
  && git apply /tmp/openclaw-plugin-capture.patch \
  && git apply --check /tmp/openclaw-slack-routing.patch \
@@ -44,7 +45,7 @@ RUN pnpm test src/commands/doctor-config-flow*.test.ts src/flows/doctor-health-c
 FROM openclaw-source AS openclaw-build
 COPY --from=openclaw-release /app/dist/extensions/ /tmp/release-extensions/
 RUN set -eu; \
-    selected_plugins="$(node -e 'process.stdout.write([...new Set([...require("node:fs").readdirSync("/tmp/release-extensions"), "codex", "acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"])].join(" "))')"; \
+    selected_plugins="$(node -e 'process.stdout.write([...new Set([...require("node:fs").readdirSync("/tmp/release-extensions").filter((id) => id !== "node_modules" && require("node:fs").existsSync("/tmp/release-extensions/" + id + "/package.json")), "codex", "acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"])].join(" "))')"; \
     OPENCLAW_INTERNAL_DOCKER_BUILD_PLUGIN_IDS="$selected_plugins" pnpm build:docker; \
     node --import ./scripts/tsx.mjs --input-type=module -e 'import fs from "node:fs"; import { execFileSync } from "node:child_process"; import { generateNpmPackageLock, packageJsonForNpmLock, readNpmLockOverrides } from "./scripts/generate-npm-package-lock.mts"; import { resolveNpmRunner } from "./scripts/npm-runner.mts"; for (const plugin of ["acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"]) { const directory = "/tmp/" + plugin + "-production-dependencies"; fs.mkdirSync(directory); const { name, version, dependencies, optionalDependencies } = JSON.parse(fs.readFileSync("extensions/" + plugin + "/package.json", "utf8")); const manifest = { name, version, dependencies, optionalDependencies }; fs.writeFileSync(directory + "/package.json", JSON.stringify(packageJsonForNpmLock(manifest, readNpmLockOverrides(manifest, directory)))); fs.writeFileSync(directory + "/package-lock.json", generateNpmPackageLock(directory, { installStrategy: "shallow" })); const runner = resolveNpmRunner({ npmArgs: ["ci", "--install-strategy=shallow", "--omit=dev", "--omit=peer", "--ignore-scripts", "--no-fund", "--workspaces=false"] }); execFileSync(runner.command, runner.args, { cwd: directory, stdio: "inherit" }); const audit = resolveNpmRunner({ npmArgs: ["audit", "--omit=dev", "--omit=peer", "--audit-level=low", "--workspaces=false"] }); execFileSync(audit.command, audit.args, { cwd: directory, stdio: "inherit" }); }'; \
     pnpm ui:build; \
@@ -64,7 +65,7 @@ FROM openclaw-build AS openclaw-production
 RUN set -eu; \
     rm -rf node_modules ui/node_modules; \
     find packages extensions -name node_modules -prune -exec rm -rf {} +; \
-    selected_plugins="$(node -e 'process.stdout.write([...new Set([...require("node:fs").readdirSync("/tmp/release-extensions"), "codex", "acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"])].join(" "))')"; \
+    selected_plugins="$(node -e 'process.stdout.write([...new Set([...require("node:fs").readdirSync("/tmp/release-extensions").filter((id) => id !== "node_modules" && require("node:fs").existsSync("/tmp/release-extensions/" + id + "/package.json")), "codex", "acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"])].join(" "))')"; \
     set -- --filter . --filter ./ui --filter './packages/*'; \
     for plugin in $selected_plugins; do set -- "$@" --filter "./extensions/$plugin"; done; \
     NODE_OPTIONS=--max-old-space-size=2048 pnpm install --frozen-lockfile --prod "$@" \
@@ -164,15 +165,20 @@ RUN set -eu; \
 # such as iPhone HEIC photos (without it they fail with "Image processor
 # unavailable"). Not pinned to exact versions: a Debian security update removes
 # the previous version from the mirror, so an exact pin would eventually break
-# every build. (The grep fails the build if ImageMagick can't read HEIC, so the
-# pipe needs no pipefail.)
+# every build. Debian trixie ships ImageMagick 7 (`magick`, which OpenClaw's
+# image processor tries first) and moves libheif's HEVC decoder into its own
+# plugin package, which --no-install-recommends would otherwise skip. The build
+# fails if ImageMagick can't read HEIC; ImageMagick 7 lists HEIC with or without
+# the native-blob `*` marker.
 # hadolint ignore=DL3008,DL4006
 RUN apt-get update \
- && apt-get install -y --no-install-recommends jq tmux procps file imagemagick libheif1 \
+ && apt-get install -y --no-install-recommends jq tmux procps file imagemagick libheif1 libheif-plugin-libde265 \
  && rm -rf /var/lib/apt/lists/* \
  && jq --version \
  && tmux -V \
- && convert -list format | grep -E "^ *HEIC[*] +HEIC +r"
+ && magick -list format > /tmp/imagemagick-formats \
+ && { grep -E "^ *HEIC[*]? +HEIC +r" /tmp/imagemagick-formats || { grep -i heic /tmp/imagemagick-formats; magick -list delegate | grep -i heic; exit 1; }; } \
+ && rm /tmp/imagemagick-formats
 
 # gog, the Google Workspace CLI for the gog skill. Pinned release, verified
 # against the project's published checksums.
