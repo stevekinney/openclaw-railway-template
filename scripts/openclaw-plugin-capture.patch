@@ -2690,10 +2690,10 @@ index f98c15d..4d14a55 100644
        readOnly,
        retainSourceCustody: params.retainSourceCustody,
 diff --git a/src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts b/src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts
-index 03d2b3a..27ad4db 100644
+index 03d2b3a..b65e772 100644
 --- a/src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts
 +++ b/src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts
-@@ -69,6 +69,96 @@ it("releases the first resolver owner while a later workspace keeps the dispatch
+@@ -69,6 +69,99 @@ it("releases the first resolver owner while a later workspace keeps the dispatch
    }
  });
 
@@ -2764,7 +2764,10 @@ index 03d2b3a..27ad4db 100644
 +        calls.length = 0;
 +        assert.equal((await plugin.read()).value, "captured");
 +        for (const name of ["moduleRoot", "assertModuleAvailable", "prepareModule"]) {
-+          assert(calls.some(call => call.name === name && call.filename.startsWith(artifact.boundaryRoot + "/")), name);
++          assert(
++            calls.some(call => call.name === name && call.filename.startsWith(artifact.boundaryRoot + "/")),
++            name + " not called inside " + artifact.boundaryRoot + "; calls: " + JSON.stringify(calls),
++          );
 +        }
 +        await assert.rejects(plugin.readBlocked(), /captured input unavailable/);
 +      });
