@@ -744,7 +744,7 @@ index 7fc90d7..bd3b040 100644
            });
          return;
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index feb9d6a..1ad6065 100644
+index feb9d6a..baa4195 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
 @@ -163,6 +163,8 @@ settings:
@@ -756,7 +756,17 @@ index feb9d6a..1ad6065 100644
    '@lancedb/lancedb>@huggingface/transformers': '-'
    baileys>sharp: '-'
    baileys>audio-decode: 3.12.0
-@@ -4386,49 +4388,58 @@ packages:
+@@ -179,7 +181,8 @@ overrides:
+   '@aws-sdk/core': 3.979.1
+   '@aws-sdk/credential-provider-node': 3.972.92
+   '@aws-sdk/xml-builder': 3.972.42
+-  '@hono/node-server': 2.1.5
++  '@hono/node-server': 2.1.11
++  hono: 4.13.19
+   axios: 1.21.0
+   fast-uri: 4.2.3
+   follow-redirects: 1.16.2
+@@ -4386,49 +4389,58 @@ packages:
      resolution: {integrity: sha512-pNjCd0q8femu8zRtt96+i8peDHARkJhkf494CsmZhtDJCOg8+RA9VoqJch4GlgOx4qGNH6mF5x5o3k/Ub/O6XA==}
      cpu: [arm64]
      os: [darwin]
@@ -815,7 +825,22 @@ index feb9d6a..1ad6065 100644
 
    '@google/genai@2.32.0':
      resolution: {integrity: sha512-60c79uXpR0a47bmGqDxbXEBuQUalNmwo5mx5kqb91jIW4FoqpsLSt86DeVhRhtH5+s/16Wqxt3sXzFQn2U1OHQ==}
-@@ -5370,7 +5381,7 @@ packages:
+@@ -4487,11 +4499,11 @@ packages:
+     resolution: {integrity: sha512-84/0u0kqKy4qcKupIDaTtbkmk+3qFDuMzxTC0NPfVlHcUT+jHGdP+QCqwEw94/GJxRezDeBLwxaclkBZgCdeUg==}
+     hasBin: true
+
+-  '@hono/node-server@2.1.5':
+-    resolution: {integrity: sha512-MgP/I06GdvsilDspMk/qmRzpk8LOUStP6jFAbSRi40W09DhoyUn+Mj7eyKICPqeYKybOjVFLVIAQzvu1bfIa7Q==}
++  '@hono/node-server@2.1.11':
++    resolution: {integrity: sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog==}
+     engines: {node: '>=20'}
+     peerDependencies:
+-      hono: ^4 || ^5.0.0-0
++      hono: 4.13.19
+
+   '@huggingface/tokenizers@0.2.0':
+     resolution: {integrity: sha512-LidMHe1FpcSYH4vcSjXooda34pC0M8m1gmDOv7SQi6Iv+ib1zX7J3sHBCC9/3FPCkn2k1b55FneVqMRxrr99pg==}
+@@ -5370,7 +5382,7 @@ packages:
      resolution: {integrity: sha512-sD4iLgOdRu6H1jMtRpFAb+fzJrrrM5WO/ojX+vNtR+si9WLuxWKFNjluBTTK6ea75x4BAAoswCF5YGUZKqW3vQ==}
      engines: {node: '>=22.19.0'}
      peerDependencies:
@@ -824,7 +849,7 @@ index feb9d6a..1ad6065 100644
 
    '@openclaw/uirouter@0.1.2':
      resolution: {integrity: sha512-m2FOEvUfXXIrHa5VFJBV/1CtQt1NkvE9duGvURvExUCizryRGqSLlZdYvV+cXQqV4No4UPWhz2F5H+iNFNSljg==}
-@@ -6400,7 +6411,7 @@ packages:
+@@ -6400,7 +6412,7 @@ packages:
      resolution: {integrity: sha512-F9T+FKbtsYRKV23X8l6WW1fx7ncqsMufg+HLA4ffHf/MvZSCvPunFw576ekmY0Q03kgTAIByTKDJxnM+wn1okg==}
      engines: {node: '>=20', npm: '>=9.6.4'}
      peerDependencies:
@@ -833,7 +858,7 @@ index feb9d6a..1ad6065 100644
 
    '@slack/types@3.3.0':
      resolution: {integrity: sha512-11r2kM9Zy/UlaV6OwPibZueVlyNJ5xtHEHK/iYDnPLyhQcxRtsifNAwNhJ1Lm0nszW4jrWCHThXCHCNJC/hvqg==}
-@@ -7391,6 +7402,7 @@ packages:
+@@ -7391,6 +7403,7 @@ packages:
    audio-decode@3.12.0:
      resolution: {integrity: sha512-IUI5OJ82TGAwdE+WcE2guYUlvZV8vVuU4f9UMW6L6X3zc9JOt8f4/VJzSgEnzs39cxZnwl06iPZNIs3y898XKQ==}
      engines: {node: '>=18'}
@@ -841,7 +866,18 @@ index feb9d6a..1ad6065 100644
 
    audio-type@2.8.0:
      resolution: {integrity: sha512-11GuSvJedvhjc7/6JaCHVndKcapelof4jicOTcM6Sn6j+YyZBnd4+7YnQBEJgwAzJ5Ts4yIv8Vfdt8P7/XaNeQ==}
-@@ -9624,7 +9636,7 @@ packages:
+@@ -8427,8 +8440,8 @@ packages:
+     resolution: {integrity: sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg==}
+     engines: {node: '>=12.0.0'}
+
+-  hono@4.13.13:
+-    resolution: {integrity: sha512-CQ46U0ZkAGmbT/4UxdzzGJpacP2IeKgY4a5/tOI9AABbpOMfK739wfDXmv1usCk+3RkKj1hQy4/fjhiwa2xlrA==}
++  hono@4.13.19:
++    resolution: {integrity: sha512-KmXvQAXwcAHV+muzbIwoJ23niEB5nMoDVr9WcRkU8mvjUECm/1+7v4Jgp7P7a+H6MLFrh+vXrGonGrGS+RQfkA==}
+     engines: {node: '>=16.9.0'}
+
+   hookable@6.1.2:
+@@ -9624,7 +9637,7 @@ packages:
        '@smithy/hash-node': '>=4.3.0 <5'
        '@smithy/signature-v4': '>=5.4.0 <6'
        google-auth-library: '>=9.15.1 <12'
@@ -850,7 +886,7 @@ index feb9d6a..1ad6065 100644
        ws: ^8.21.0
        zod: ^3.25 || ^4.0
      peerDependenciesMeta:
-@@ -10734,10 +10746,6 @@ packages:
+@@ -10734,10 +10747,6 @@ packages:
    undici-types@8.9.0:
      resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
 
@@ -861,7 +897,7 @@ index feb9d6a..1ad6065 100644
    undici@8.12.3:
      resolution: {integrity: sha512-+fdndUTwBP86cVjihTp21hZHo7d6oj1c/47XPA3lL8mM0XHs+C4EkcjmgRsFnFk2f/UONGDy9ItBItmXsLOQHw==}
      engines: {node: '>=22.19.0'}
-@@ -11102,18 +11110,22 @@ packages:
+@@ -11102,18 +11111,22 @@ packages:
    yuku-ast@0.19.0:
      resolution: {integrity: sha512-PyCsiScaelhxBGzL8dyeJkLqvRZycoh78R31Vrt/WqYrm0hMFoKwIw/X7Dx5mBKLWAMlV9I9HEyBOHnj2gZVyw==}
      engines: {node: '>=14.18.0'}
@@ -884,7 +920,7 @@ index feb9d6a..1ad6065 100644
 
    zca-js@2.2.0:
      resolution: {integrity: sha512-pBU0T0/uadH3Neq7yMssUmE769VVuqKhL8YD1HqQQG8e6lkwueAopNu0vhJdqiJRHZdPIEomT2FxRzauOx4pgA==}
-@@ -11127,9 +11139,6 @@ packages:
+@@ -11127,9 +11140,6 @@ packages:
    zod@3.25.76:
      resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
 
@@ -894,7 +930,7 @@ index feb9d6a..1ad6065 100644
    zod@4.6.7:
      resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
 
-@@ -12580,7 +12589,7 @@ snapshots:
+@@ -12580,7 +12590,7 @@ snapshots:
      dependencies:
        koffi: 3.2.1
        vscode-jsonrpc: 8.2.1
@@ -903,7 +939,54 @@ index feb9d6a..1ad6065 100644
      optionalDependencies:
        '@github/copilot-sdk-darwin-arm64': 1.0.25
        '@github/copilot-sdk-darwin-x64': 1.0.25
-@@ -17162,7 +17171,7 @@ snapshots:
+@@ -12654,9 +12664,9 @@ snapshots:
+     transitivePeerDependencies:
+       - supports-color
+
+-  '@hono/node-server@2.1.5(hono@4.13.13)':
++  '@hono/node-server@2.1.11(hono@4.13.19)':
+     dependencies:
+-      hono: 4.13.13
++      hono: 4.13.19
+
+   '@huggingface/tokenizers@0.2.0': {}
+
+@@ -13165,13 +13175,13 @@ snapshots:
+
+   '@modelcontextprotocol/node@2.1.2(@modelcontextprotocol/server@2.4.0)':
+     dependencies:
+-      '@hono/node-server': 2.1.5(hono@4.13.13)
++      '@hono/node-server': 2.1.11(hono@4.13.19)
+       '@modelcontextprotocol/server': 2.4.0
+-      hono: 4.13.13
++      hono: 4.13.19
+
+   '@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7)':
+     dependencies:
+-      '@hono/node-server': 2.1.5(hono@4.13.13)
++      '@hono/node-server': 2.1.11(hono@4.13.19)
+       ajv: 8.20.0
+       ajv-formats: 3.0.1(ajv@8.20.0)
+       content-type: 1.0.5
+@@ -13181,7 +13191,7 @@ snapshots:
+       eventsource-parser: 3.1.1
+       express: 5.3.0(supports-color@10.2.2)
+       express-rate-limit: 8.7.1(express@5.3.0(supports-color@10.2.2))(supports-color@10.2.2)
+-      hono: 4.13.13
++      hono: 4.13.19
+       jose: 6.2.14
+       json-schema-typed: 8.0.2
+       pkce-challenge: 5.0.1
+@@ -16511,7 +16521,7 @@ snapshots:
+
+   highlight.js@11.12.0: {}
+
+-  hono@4.13.13: {}
++  hono@4.13.19: {}
+
+   hookable@6.1.2: {}
+
+@@ -17162,7 +17172,7 @@ snapshots:
        nodemailer: 10.1.0
        punycode.js: 2.3.1
        tldts: 7.4.18
@@ -912,7 +995,7 @@ index feb9d6a..1ad6065 100644
 
    mailparser@3.14.1:
      dependencies:
-@@ -19050,8 +19059,6 @@ snapshots:
+@@ -19050,8 +19060,6 @@ snapshots:
 
    undici-types@8.9.0: {}
 
@@ -921,7 +1004,7 @@ index feb9d6a..1ad6065 100644
    undici@8.12.3: {}
 
    unhomoglyph@1.0.6: {}
-@@ -19393,8 +19400,6 @@ snapshots:
+@@ -19393,8 +19401,6 @@ snapshots:
 
    zod@3.25.76: {}
 
@@ -931,7 +1014,7 @@ index feb9d6a..1ad6065 100644
 
    zwitch@2.0.4: {}
 diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
-index 7e43293..769e0ab 100644
+index 7e43293..20caf8e 100644
 --- a/pnpm-workspace.yaml
 +++ b/pnpm-workspace.yaml
 @@ -48,6 +48,10 @@ verifyDepsBeforeRun: false
@@ -945,6 +1028,18 @@ index 7e43293..769e0ab 100644
    # Memory LanceDB supplies vectors; WhatsApp prepares thumbnails with Rastermill.
    "@lancedb/lancedb>@huggingface/transformers": "-"
    "baileys>sharp": "-"
+@@ -65,7 +69,10 @@ overrides:
+   "@aws-sdk/core": 3.979.1
+   "@aws-sdk/credential-provider-node": 3.972.92
+   "@aws-sdk/xml-builder": 3.972.42
+-  "@hono/node-server": 2.1.5
++  # GHSA-qv5m-9pm6-hqp3 / GHSA-jpvv-r467-5p4w (@hono/node-server <2.1.6) and the
++  # hono <=4.13.15 advisories reach the image through the ACP adapters.
++  "@hono/node-server": 2.1.11
++  hono: 4.13.19
+   axios: 1.21.0
+   fast-uri: 4.2.3
+   follow-redirects: 1.16.2
 diff --git a/scripts/lib/bundled-plugin-dependency-links.mjs b/scripts/lib/bundled-plugin-dependency-links.mjs
 index 80675fa..2e90ae4 100644
 --- a/scripts/lib/bundled-plugin-dependency-links.mjs
