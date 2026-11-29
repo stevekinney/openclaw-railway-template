@@ -44,8 +44,13 @@ jobs:
           }
           # Tags are v-prefixed for gh and gog but not for Homebrew; the pins
           # never carry the prefix.
+          # The lookup and the prefix strip are separate steps: in a pipeline,
+          # a failed gh call would be hidden behind sed's exit status.
           latest() {
-            gh release view --repo "$1" --json tagName --jq .tagName | sed 's/^v//'
+            tag="$(gh release view --repo "$1" --json tagName --jq .tagName)" \
+              || { echo "release lookup failed for $1" >&2; exit 1; }
+            [ -n "$tag" ] || { echo "no latest release found for $1" >&2; exit 1; }
+            printf '%s' "${tag#v}"
           }
           release_url() {
             gh release view --repo "$1" --json url --jq .url
@@ -55,7 +60,7 @@ jobs:
           stale=0
           check() {
             name="$1"; repository="$2"; current="$3"
-            newest="$(latest "$repository")"
+            newest="$(latest "$repository")" || exit 1
             if [ "$current" = "$newest" ]; then
               echo "$name $current is current"
             else
