@@ -50,7 +50,7 @@ test("worker host and build versions must match", async () => {
 
 test("the Codex worker is selected for both Docker build and production pruning", async () => {
   const dockerfile = await readFile(new URL("../Dockerfile", import.meta.url), "utf8");
-  assert.equal((dockerfile.match(/readdirSync\("\/tmp\/release-extensions"\), "codex"/g) ?? []).length, 2);
+  assert.equal((dockerfile.match(/readdirSync\("\/tmp\/release-extensions"\)\.filter\(\(id\) => id !== "node_modules" && require\("node:fs"\)\.existsSync\("\/tmp\/release-extensions\/" \+ id \+ "\/package\.json"\)\), "codex"/g) ?? []).length, 2);
 });
 
 test("the Docker build inventories all runtime artifacts after package composition", async () => {

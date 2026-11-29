@@ -17,23 +17,27 @@ relay_node() {
 # Prints the status of a request to the webhook routes on PORT (8080), made from
 # another container on the network, the way Railway's edge delivers it when the
 # service has a domain. Extra arguments are name=value request headers; METHOD
-# overrides POST and BODY_BYTES sends a body of that many bytes.
+# overrides POST and BODY_BYTES sends a body of that many bytes. The wake uses
+# mode "now": 2026.11 retired heartbeats, so a fresh volume has no scheduled
+# session for next-heartbeat to reach (503).
 relay_status() {
   path="$1"
   shift
   relay_node -e '
     const [method, url, size, ...pairs] = process.argv.slice(1);
     const headers = { "content-type": "application/json", ...Object.fromEntries(pairs.map((pair) => pair.split(/=(.*)/s).slice(0, 2))) };
-    const body = method === "POST" ? (Number(size) > 0 ? "x".repeat(Number(size)) : JSON.stringify({ text: "relay test", mode: "next-heartbeat", agentId: "main" })) : undefined;
+    const body = method === "POST" ? (Number(size) > 0 ? "x".repeat(Number(size)) : JSON.stringify({ text: "relay test", mode: "now", agentId: "main" })) : undefined;
     fetch(url, { method, headers, body }).then((response) => console.log(response.status), () => console.log("unreachable"));
   ' "${METHOD:-POST}" "http://$(container_address "$gateway"):8080$path" "${BODY_BYTES:-0}" "$@"
 }
 
 run_webhook_image_checks() {
   log "webhook routes on PORT (public only with a Railway domain)"
-  gateway_cli config set hooks.enabled true >/dev/null 2>&1
+  # OpenClaw 2026.11 applies config set through the running Gateway; enabling
+  # hooks before a token exists persists but fails to apply, so enable last.
   gateway_cli config set hooks.token '${OPENCLAW_HOOKS_TOKEN}' >/dev/null 2>&1
   gateway_cli config set hooks.allowedAgentIds '["main"]' --strict-json >/dev/null 2>&1
+  gateway_cli config set hooks.enabled true >/dev/null 2>&1
   attempt=0
   until [ "$(relay_status /hooks/wake "authorization=Bearer $hooks_token")" = 200 ] || [ "$attempt" -ge 20 ]; do
     sleep 1
