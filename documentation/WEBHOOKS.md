@@ -36,8 +36,10 @@ flowchart LR
 - Every other path and method is 404, and a malformed request is 400. A body
   over 1 MiB (or a `Content-Length` that says so) gets 413 at once, without the
   rest being read. After 20 failed hook attempts in a minute, a caller is
-  locked out of the hook routes for 10 minutes (429), keyed on the address
-  Railway's edge appends to `X-Forwarded-For`, which callers can't change.
+  locked out of the hook routes for 10 minutes (429), keyed on the connecting
+  socket address. Forwarding headers do not determine lockout identity:
+  direct callers on Railway's private network can forge them. Public senders
+  sharing a Railway edge address may share a lockout.
   Rejected Gmail pushes don't count: Google's push addresses are shared, and
   the watcher checks its token anyway.
 - Hook requests keep the sender's own headers, so a transform can check a

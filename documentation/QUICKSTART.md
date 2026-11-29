@@ -188,7 +188,7 @@ with full access.
   on the Hobby plan, and Railway's backup docs don't say which plans include
   them, so check the tab on yours. An OpenClaw archive (`openclaw backup
   create`) works on any plan and is the alternative; see
-  [UPGRADING.md](UPGRADING.md#4-back-up).
+  [UPGRADING.md](UPGRADING.md#back-up).
 - **Audit:** `railway ssh --service openclaw -- openclaw security audit` should
   report 0 critical and one expected warning, `gateway.trusted_proxies_missing`
   ([why](SECURITY.md#security-audit)).

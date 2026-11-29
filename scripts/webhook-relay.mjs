@@ -97,11 +97,9 @@ export function createWebhookHandler({ gatewayPort, gmailPort, hooksPath = "/hoo
       response.writeHead(400).end();
       return;
     }
-    // Railway's edge appends the caller to X-Forwarded-For, after anything the
-    // client sent, so only the last entry is trustworthy. (X-Real-IP is not
-    // used: a request that didn't come through the edge could set it freely.)
-    const forwarded = String(request.headers["x-forwarded-for"] ?? "").split(",").at(-1).trim();
-    const caller = forwarded || String(request.socket.remoteAddress ?? "");
+    // The listener also accepts direct private-network connections. Forwarding
+    // headers cannot authenticate those callers, so lockouts use only the peer.
+    const caller = String(request.socket.remoteAddress ?? "unknown");
     const now = Date.now();
     let target;
     const headers = {};

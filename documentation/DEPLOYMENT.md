@@ -24,6 +24,8 @@ verified, and where, is in [ACCEPTANCE_CRITERIA.md](ACCEPTANCE_CRITERIA.md).
   the first connection is trust-on-first-use: accept the prompt once in an
   interactive terminal.
 - Node.js 24+ (to evaluate `.railway/railway.ts`).
+- `jq` when applying Infrastructure as Code to an existing project, to read its
+  current volume size from Railway.
 - A Tailscale tailnet with MagicDNS and
   [HTTPS certificates](https://tailscale.com/kb/1153/enabling-https) enabled.
   Serve requires them; there is no plaintext fallback.
@@ -58,13 +60,32 @@ Point `.railway/railway.ts` at your fork: edit `sourceRepository` in the file
 (it then travels with your fork), or export the variable for this shell:
 
 ```bash
-export OPENCLAW_RAILWAY_REPOSITORY=<you>/<your-fork>
-railway config plan
-railway config apply
+export OPENCLAW_RAILWAY_REPOSITORY="your-github-owner/your-fork"
 ```
 
-The plan shows one service (`openclaw`), one volume (`openclaw-state` at
-`/data`), and no domains.
+The `5,000 MB` volume size is only the default for a new project. Before planning or applying IaC to an existing project, read back its current volume size and export it so the plan cannot request a decrease:
+
+```bash
+export OPENCLAW_RAILWAY_PROJECT_ID="replace-with-project-id"
+export OPENCLAW_RAILWAY_ENVIRONMENT=production
+export OPENCLAW_RAILWAY_VOLUME_SIZE_MB="$(
+  railway status \
+    --project "$OPENCLAW_RAILWAY_PROJECT_ID" \
+    --environment "$OPENCLAW_RAILWAY_ENVIRONMENT" \
+    --json |
+    jq -er '[.environments.edges[].node.volumeInstances.edges[].node
+      | select(.volume.name == "openclaw-state") | .sizeMB]
+      | if length == 1 then .[0] else error("Expected one openclaw-state volume") end'
+)"
+```
+
+Now plan and review the result before applying:
+
+```bash
+railway config plan
+```
+
+The plan shows one service (`openclaw`), one volume (`openclaw-state` at `/data`), and no domains. For an existing project, it must not show a change to `openclaw-state config.sizeMB`; stop and re-read the live volume size if it does. Only then run `railway config apply`.
 
 Railway builds the service immediately. The first deploy fails, as expected:
 the entrypoint refuses to start until step 3 sets its variables.
@@ -84,6 +105,7 @@ Create one service from your GitHub fork, named `openclaw`. Then:
 | Replicas | 1 |
 | Draining seconds | 330 |
 | `PORT` variable | **none** (Railway's default, 8080, is where the health relay listens) |
+| `XDG_CACHE_HOME` variable | `/tmp` (disposable SQLite inspection snapshots use container storage) |
 | Public networking | none |
 
 </details>
@@ -204,7 +226,7 @@ and [OpenClaw's automation guide](https://docs.openclaw.ai/start/wizard-cli-auto
 
 Onboarding rewrites the Gateway settings, which needs a restart. Because Railway is the
 supervisor (`OPENCLAW_SUPERVISOR_MODE=external`), the Gateway exits cleanly and
-Railway's `ALWAYS` restart policy starts it again (back in about 30 s).
+Railway's `ALWAYS` restart policy starts it again. Routine boots of an activated image use Gateway state admission; a new image first runs full Doctor repair. Measure the current deployment's `/startupz` timing rather than relying on an older release's restart time.
 Then check that the agent answers:
 
 ```bash
@@ -302,14 +324,15 @@ reported `gateway.probe_failed` on every 2026.9.8 install
 
 | Check | Command | Expected |
 | --- | --- | --- |
-| Version | `railway ssh --service openclaw -- openclaw --version` | `OpenClaw 2026.10.3` |
+| Version | `railway ssh --service openclaw -- openclaw --version` | `OpenClaw 2026.10.5` |
 | Gateway health | `railway ssh --service openclaw -- openclaw health` | OK |
 | Deep readiness | `curl -fsS https://<machine-name>.<tailnet>.ts.net/readyz` (tailnet device) | `{"ready":true}` |
 | No public exposure | Railway dashboard → `openclaw` → Settings → Networking | no domains, no TCP proxy |
 | Loopback-only Gateway | `railway ssh --service openclaw -- openclaw config get gateway.bind` | `loopback` |
 | Desktop | `openclaw-mac status --json` | primary `connected` |
 | Telegram | DM the bot | agent reply |
-| Persistence | `railway redeploy --service openclaw --yes`, then repeat the Desktop check | still paired, no re-approval |
+| Same-image activation | `railway restart --service openclaw --yes`, then inspect the startup logs | unchanged activation, Gateway state admission, no second Doctor |
+| Persistence across container replacement | `railway redeploy --service openclaw --yes`, then repeat the Desktop check | still paired, no re-approval; a rebuilt image may require Doctor activation |
 | Tailscale persistence | After the redeploy, `railway logs --service openclaw` | `serve enabled` again, no new `logged in to Tailscale`; same machine and IP |
 
 ## Keeping variables in sync
@@ -334,7 +357,7 @@ backup docs don't say which plans include them, so check the tab on yours. The
 volume holds the Tailscale node key too, so a restore brings back the same
 machine. Without scheduled backups, `openclaw backup create` produces a portable
 archive of the Gateway's state on any plan. See
-[UPGRADING.md](UPGRADING.md#4-back-up) for both, and for restores.
+[UPGRADING.md](UPGRADING.md#back-up) for both, and for restores.
 
 ## Cost and teardown
 
@@ -353,7 +376,7 @@ the provider.
 1. In Railway, delete the `openclaw` service and its `openclaw-state` volume (or
    the whole project, if it holds nothing else). The volume is where every
    conversation, credential, and the Tailscale node key live, so export what you
-   want first ([UPGRADING.md](UPGRADING.md#4-back-up)).
+   want first ([UPGRADING.md](UPGRADING.md#back-up)).
 2. In the Tailscale admin console, remove the machine (**Machines → ⋯ →
    Remove**).
 3. Under **Settings → Keys**, revoke any auth key you created for it that is

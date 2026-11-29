@@ -9,7 +9,7 @@ For a copyable list of the runtime variables, see [`.env.example`](../.env.examp
 
 | Setting | Where | Value |
 | --- | --- | --- |
-| OpenClaw version | `Dockerfile` `FROM` line | `ghcr.io/openclaw/openclaw:2026.10.3@sha256:70b8…` — the only version pin |
+| OpenClaw version | `Dockerfile` `FROM` line | `ghcr.io/openclaw/openclaw:2026.10.5@sha256:f40d…` — the only version pin |
 | `HOME` | `scripts/as-node.sh` | `/data/home`, on the volume, for the Gateway and `as-node` commands, so tool logins and settings under `~` persist. A root shell's `HOME` is `/root`. See [TOOLS.md](TOOLS.md). |
 | Skill tools | `Dockerfile`, `tools/package.json` | `gog`, `claude`, `codex`, `jq`, `tmux`, ImageMagick as a pinned baseline; see [TOOLS.md](TOOLS.md). |
 | Homebrew | `Dockerfile` (seed), `/data/linuxbrew` | Homebrew 7.0.9 seeded onto the volume on first boot, then self-updating. `/home/linuxbrew/.linuxbrew` is a symlink to it. |

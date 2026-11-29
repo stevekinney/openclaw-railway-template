@@ -17,7 +17,7 @@ with Railway Infrastructure as Code (`.railway/railway.ts`).
 
 ## How it works
 
-- **OpenClaw 2026.10.3**, the official image pinned by digest. Upgrading OpenClaw
+- **OpenClaw 2026.10.5**, the official image pinned by digest. Upgrading OpenClaw
   means changing one `FROM` line.
 - **The Gateway is the main process.** No setup server or reverse proxy. A
   short entrypoint prepares the volume, logs Tailscale in on first boot, and
@@ -33,10 +33,7 @@ with Railway Infrastructure as Code (`.railway/railway.ts`).
   becomes the machine name and so the tailnet address (`My Gateway` →
   `https://my-gateway.<tailnet>.ts.net`), so a second deployment gets its own
   name instead of `openclaw-1`.
-- **All state on one volume** at `/data`: OpenClaw's state in `/data/.openclaw`
-  (migrated by OpenClaw's own Doctor on every start), Tailscale's node state,
-  the home directory, and Homebrew, so the machine identity, tool logins, and
-  updates survive redeploys.
+- **Persistent state**: OpenClaw state, Tailscale identity, your home directory, and Homebrew live on the volume at `/data`. A new OpenClaw build runs Doctor before starting Gateway; routine boots use Gateway state admission. Disposable database inspection snapshots and plugin execution copies use container temporary storage. Doctor retains the newest three sealed standalone recovery snapshots for up to 30 days, preserving incomplete snapshots and update recovery captures.
 - **Tools for skills included.** `gh`, `gog`, Claude Code, Codex, `jq`, `tmux`,
   and ImageMagick (for iPhone HEIC photos) ship as a pinned baseline; Homebrew
   and `npm install -g` add or update tools on the volume.

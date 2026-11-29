@@ -60,22 +60,41 @@ without_tailscale="${OPENCLAW_RAILWAY_TEST_WITHOUT_TAILSCALE:-}"
 state_directory="$OPENCLAW_HOME/.openclaw"
 config_file="$state_directory/openclaw.json"
 
+# Refuse redirected state paths before root changes ownership or creates files.
+# Check ancestors too: a nested path must not hide a symlink on the volume.
+for managed_directory in "$OPENCLAW_HOME" "$state_directory" "$node_home" "$TS_STATE_DIR" /data/linuxbrew "$(dirname "$TS_SOCKET")"; do
+  directory="$managed_directory"
+  while [ "$directory" != / ] && [ "$directory" != . ]; do
+    # /var/run is the image's root-owned alias for /run, used by Tailscale.
+    if [ "$directory" != /var/run ] && [ -L "$directory" ]; then
+      fail "$managed_directory contains a symbolic link ($directory); restore a real state directory before restarting."
+    fi
+    directory="$(dirname "$directory")"
+  done
+done
+
 if ! mountpoint -q "$OPENCLAW_HOME"; then
   printf 'openclaw-railway: warning: %s is not a mounted volume; all OpenClaw state will be lost when this container is replaced.\n' "$OPENCLAW_HOME" >&2
 fi
 
-# node owns /data, so it could replace one of these directories with a symbolic
-# link to, say, /usr/local/bin, which the install and chown below would then
-# hand to node. Nothing here creates links, so refuse them.
-for directory in "$state_directory" "$node_home" "$TS_STATE_DIR"; do
-  [ ! -L "$directory" ] || fail "$directory is a symbolic link, which this root entrypoint won't follow. Replace it with the directory it points to, then redeploy."
-done
 install -d -o node -g node -m 700 "$state_directory" "$node_home" "$TS_STATE_DIR"
 install -d -o node -g node -m 755 "$(dirname "$TS_SOCKET")"
 chown node:node "$OPENCLAW_HOME"
 # A root shell (for example `railway ssh` without the wrappers) can leave
 # root-owned files behind, which locks the Gateway and its tools out of them.
-find "$state_directory" "$node_home" "$TS_STATE_DIR" -xdev ! -user node -exec chown -h node:node {} +
+# Walk independent roots concurrently; admit no state until every repair finishes.
+ownership_process_identifiers=""
+for ownership_directory in "$state_directory" "$node_home" "$TS_STATE_DIR"; do
+  find "$ownership_directory" -xdev ! -user node -exec chown -h node:node {} + &
+  ownership_process_identifiers="$ownership_process_identifiers $!"
+done
+ownership_failed=0
+for ownership_process_identifier in $ownership_process_identifiers; do
+  if ! wait "$ownership_process_identifier"; then
+    ownership_failed=1
+  fi
+done
+[ "$ownership_failed" = 0 ] || fail "volume ownership repair failed; configuration and Gateway startup were not admitted"
 
 # Written beside the config and renamed into place, so an interrupted first
 # boot never leaves a partial config behind.

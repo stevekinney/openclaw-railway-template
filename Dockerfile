@@ -1,19 +1,125 @@
 # syntax=docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
 
+FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS runtime-node
+
 # Tailscale runs inside this container, next to the Gateway; only its two
 # binaries are taken from the official image. Dependabot tracks this pin.
 FROM tailscale/tailscale:v1.104.1@sha256:87c55d6be56ad85b3d8bceca5f87f73de288c609131460dd1be1874c250cc41d AS tailscale
 
-# The OpenClaw release this template deploys. This line is the single source of
-# truth for the version: an upgrade changes the tag and digest together and
-# nothing else. See documentation/UPGRADING.md.
-FROM ghcr.io/openclaw/openclaw:2026.10.3@sha256:70b8dbd23f8d27a206f43f9828fdebc87289e50d56dc55177354c9270d764026
+# The release supplies the base image and existing plugin selection.
+FROM ghcr.io/openclaw/openclaw:2026.10.5@sha256:f40d1e66fd14d8c5b49c832f4100f83b53fdc01f5108f7db11de38fd0ee6dbe5 AS openclaw-release
+
+# Rebuild the pinned release with the reviewed cold-capture engine fix. Keep the
+# patch tied to this source revision; an upstream upgrade must revalidate it.
+FROM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS bun
+FROM node:24-bookworm@sha256:64af3819f9275802414d7cdc38c27e9d82bd564dec4d4da87d008255d36c63b4 AS openclaw-source
+WORKDIR /app
+ENV GIT_COMMIT=1b58cb9a1b4f4353e1add63c8506db4d890962e8 \
+    OPENCLAW_RUN_NODE_SKIP_DTS_BUILD=1 \
+    OPENCLAW_PREFER_PNPM=1 \
+    OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB=4352
+ADD --checksum=sha256:3f3f54c80914d8de5f5370ec417cece495d9dd9a2d329b36b63764bafa80d2c7 https://codeload.github.com/openclaw/openclaw/tar.gz/1b58cb9a1b4f4353e1add63c8506db4d890962e8 /tmp/openclaw-source.tar.gz
+RUN tar -xzf /tmp/openclaw-source.tar.gz --strip-components=1 -C /app \
+ && rm /tmp/openclaw-source.tar.gz \
+ && corepack enable
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=openclaw-release /app/dist/build-info.json /tmp/release-build-info.json
+COPY scripts/check-slack-routing.ts /tmp/check-slack-routing.ts
+RUN node /tmp/check-slack-routing.ts identity /app /tmp/release-build-info.json
+COPY scripts/openclaw-plugin-capture.patch /tmp/openclaw-plugin-capture.patch
+ADD --checksum=sha256:1d572eb84e2a12c88c23848a97238bb18ad4a131f395aff9b3f57b3e3a42cb3f https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/ee274d16a87536b97770260fa17f08ee7e80af68/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
+RUN git apply --check /tmp/openclaw-plugin-capture.patch \
+ && git apply /tmp/openclaw-plugin-capture.patch \
+ && git apply --check /tmp/openclaw-slack-routing.patch \
+ && git apply /tmp/openclaw-slack-routing.patch \
+ && node -e 'const fs = require("node:fs"); const file = "package.json"; const manifest = JSON.parse(fs.readFileSync(file, "utf8")); const command = "scripts/tsdown-build.mts"; if (manifest.scripts["build:docker"].split(command).length !== 2) throw new Error("expected one runtime compiler invocation"); manifest.scripts["build:docker"] = manifest.scripts["build:docker"].replace(command, command + " --concurrency 1"); fs.writeFileSync(file, JSON.stringify(manifest));' \
+ && pnpm install --frozen-lockfile \
+ && node /tmp/check-slack-routing.ts dependencies /app
+FROM openclaw-source AS openclaw-source-tests
+RUN pnpm test src/commands/doctor-config-flow*.test.ts src/flows/doctor-health-contributions.test.ts src/flows/doctor-health-contributions.auth-import-order.test.ts src/flows/doctor-health-contributions.availability.test.ts src/flows/doctor-health-contributions.legacy-state.test.ts src/agents/prepared-model-runtime.copilot.integration.test.ts src/agents/prepared-model-runtime.startup-registry.test.ts src/agents/prepared-model-runtime.plugin-context.test.ts src/agents/prepared-model-runtime.registry-borrow.test.ts src/plugins/loader.gateway-borrow.test.ts src/plugins/loader.async-preparation.test.ts src/gateway/server-plugins.test.ts src/gateway/server-startup-plugins.test.ts src/gateway/server-plugin-reload-recovery.test.ts src/cli/plugins-cli.install-multiple.test.ts src/cli/plugins-cli.install.test.ts src/cli/plugins-cli.lazy.test.ts --maxWorkers=1 \
+ && pnpm test src/infra/npm-install-env.test.ts src/infra/sqlite-snapshot-prefetch.test.ts src/infra/sqlite-snapshot-cow.test.ts src/infra/sqlite-snapshot.file-id.test.ts src/infra/sqlite-snapshot.transfer.test.ts src/infra/update-database-restore.test.ts src/snapshot/git-backup-codec.test.ts src/snapshot/local-repository.test.ts src/infra/update-database-generations.test.ts src/infra/update-database-backup.test.ts src/infra/update-recovery-doctor-retention.test.ts packages/worker-runtime/src/worker-task-server.test.ts src/plugins/plugin-generation-worker-codec.test.ts src/plugins/plugin-generation-worker.test.ts src/plugins/plugin-generation-worker.notifications.test.ts src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts src/plugins/loader.native-module-loader.test.ts src/plugins/path-safety.test.ts src/plugins/prune-docker-plugin-dist.test.ts src/plugins/doctor-contract-registry.custody.test.ts src/state/openclaw-state-db-publication-authority.test.ts src/plugins/plugin-generation-artifact.hashing.test.ts src/plugins/plugin-generation-artifact.admission.test.ts src/plugins/plugin-native-admission-module-graph.test.ts src/plugins/plugin-generation-artifact.native-reference.test.ts src/plugins/plugin-source-capture-directory.test.ts src/plugins/plugin-source-capture-recovery.test.ts src/plugins/plugin-generation-artifact.streaming.test.ts src/plugins/plugin-source-file.copy.test.ts test/docker-entrypoint.test.ts src/state/openclaw-state-db-readonly.snapshot-admission.test.ts src/state/openclaw-state-db-readonly.signal-custody.test.ts --maxWorkers=1 \
+ && pnpm test extensions/codex/doctor-contract-api.test.ts extensions/codex/doctor-contract-api.cold.test.ts extensions/codex/worker-entry-contract.test.ts extensions/codex/session-history-worker-runtime.test.ts --maxWorkers=1 \
+ && node scripts/run-vitest.mjs src/plugins/hooks.resolve-inbound-route.test.ts src/channels/session.test.ts src/infra/outbound/session-context.test.ts src/infra/system-events.test.ts --maxWorkers=1 \
+ && node scripts/run-vitest.mjs --config test/vitest/vitest.extension-slack.config.ts --maxWorkers=1
+FROM openclaw-source AS openclaw-build
+COPY --from=openclaw-release /app/dist/extensions/ /tmp/release-extensions/
+RUN set -eu; \
+    selected_plugins="$(node -e 'process.stdout.write([...new Set([...require("node:fs").readdirSync("/tmp/release-extensions"), "codex", "acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"])].join(" "))')"; \
+    OPENCLAW_INTERNAL_DOCKER_BUILD_PLUGIN_IDS="$selected_plugins" pnpm build:docker; \
+    node --import ./scripts/tsx.mjs --input-type=module -e 'import fs from "node:fs"; import { execFileSync } from "node:child_process"; import { generateNpmPackageLock, packageJsonForNpmLock, readNpmLockOverrides } from "./scripts/generate-npm-package-lock.mts"; import { resolveNpmRunner } from "./scripts/npm-runner.mts"; for (const plugin of ["acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"]) { const directory = "/tmp/" + plugin + "-production-dependencies"; fs.mkdirSync(directory); const { name, version, dependencies, optionalDependencies } = JSON.parse(fs.readFileSync("extensions/" + plugin + "/package.json", "utf8")); const manifest = { name, version, dependencies, optionalDependencies }; fs.writeFileSync(directory + "/package.json", JSON.stringify(packageJsonForNpmLock(manifest, readNpmLockOverrides(manifest, directory)))); fs.writeFileSync(directory + "/package-lock.json", generateNpmPackageLock(directory, { installStrategy: "shallow" })); const runner = resolveNpmRunner({ npmArgs: ["ci", "--install-strategy=shallow", "--omit=dev", "--omit=peer", "--ignore-scripts", "--no-fund", "--workspaces=false"] }); execFileSync(runner.command, runner.args, { cwd: directory, stdio: "inherit" }); const audit = resolveNpmRunner({ npmArgs: ["audit", "--omit=dev", "--omit=peer", "--audit-level=low", "--workspaces=false"] }); execFileSync(audit.command, audit.args, { cwd: directory, stdio: "inherit" }); }'; \
+    pnpm ui:build; \
+    node -e 'const fs = require("node:fs"); const file = "dist/build-info.json"; const information = JSON.parse(fs.readFileSync(file, "utf8")); information.railwayPatchDigest = require("node:crypto").hash("sha256", fs.readFileSync("/tmp/openclaw-plugin-capture.patch")); information.slackRoutingPatchDigest = require("node:crypto").hash("sha256", fs.readFileSync("/tmp/openclaw-slack-routing.patch")); information.slackRoutingContractVersion = 1; fs.writeFileSync(file, JSON.stringify(information));'; \
+    OPENCLAW_EXTENSIONS="$selected_plugins" node scripts/prune-docker-plugin-dist.mjs; \
+    find dist -name node_modules -prune -exec rm -rf {} +; \
+    find dist -type f \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.map' \) -delete
+
+# Compose the six hosted plugins into the root package before the production
+# install. The canonical helper owns manifest/inventory cleanup; only its
+# validated composition and the lockfile importer additions are retained.
+RUN node --import ./scripts/tsx.mjs --input-type=module -e 'import { composeSourceLockfile, writeDockerDistInventory } from "/tmp/check-slack-routing.ts"; await composeSourceLockfile("/app"); await writeDockerDistInventory("/app");'
+
+# Install production dependencies from the patched source lockfile, including
+# its security fixes; the released image's node_modules belong to the old lock.
+FROM openclaw-build AS openclaw-production
+RUN set -eu; \
+    rm -rf node_modules ui/node_modules; \
+    find packages extensions -name node_modules -prune -exec rm -rf {} +; \
+    selected_plugins="$(node -e 'process.stdout.write([...new Set([...require("node:fs").readdirSync("/tmp/release-extensions"), "codex", "acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"])].join(" "))')"; \
+    set -- --filter . --filter ./ui --filter './packages/*'; \
+    for plugin in $selected_plugins; do set -- "$@" --filter "./extensions/$plugin"; done; \
+    NODE_OPTIONS=--max-old-space-size=2048 pnpm install --frozen-lockfile --prod "$@" \
+      --config.supportedArchitectures.os=linux \
+      --config.supportedArchitectures.cpu="$(node -p 'process.arch')" \
+      --config.supportedArchitectures.libc=glibc; \
+    node scripts/docker/verify-fs-safe-native.mjs --package-root /app --mode require; \
+    OPENCLAW_EXTENSIONS="$selected_plugins" node scripts/prune-docker-plugin-dist.mjs; \
+    for plugin in acpx slack lobster firecrawl exa typesafe; do \
+      rm -rf "dist/extensions/$plugin/node_modules"; \
+      mkdir -p "/tmp/$plugin-production-dependencies/node_modules"; \
+      mkdir -p "/tmp/$plugin-production-dependencies/node_modules"; \
+      cp -a "/tmp/$plugin-production-dependencies/node_modules" "dist/extensions/$plugin/node_modules"; \
+      cp "/tmp/$plugin-production-dependencies/package-lock.json" "dist/extensions/$plugin/package-lock.json"; \
+    done; \
+    node --input-type=module -e 'import { linkSourcePluginDependencies } from "./scripts/lib/bundled-plugin-dependency-links.mjs"; for (const plugin of ["acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"]) linkSourcePluginDependencies("extensions/" + plugin, "dist/node_modules", { includeBin: false });'; \
+    mkdir /tmp/runtime-extension-sources; \
+    for plugin in $selected_plugins; do cp -a "extensions/$plugin" /tmp/runtime-extension-sources/; done; \
+    rm -rf node_modules/openclaw node_modules/.bin/openclaw; \
+    node -e 'process.stdout.write(JSON.stringify(require("node:fs").readdirSync("dist", { recursive: true }).toSorted()))' > /tmp/openclaw-build-files.json
+
+# Extend the release with regenerated runtime bundles from the reviewed patch.
+# See documentation/UPGRADING.md before changing the release pin.
+FROM openclaw-release
+COPY --from=runtime-node /usr/local/bin/node /usr/local/bin/node
+
+# Replace generated artifacts instead of overlaying obsolete release bundles.
+RUN rm -rf /app/dist /app/node_modules /app/packages /app/extensions
+
+# All runtime bundles and plugin assets come from the same patched source build.
+# The Control UI is rebuilt against the same runtime identity; production native
+# dependencies are installed from the same patched source lockfile.
+COPY --from=openclaw-production --chown=node:node /app/dist/ /app/dist/
+COPY --from=openclaw-production --chown=node:node /app/node_modules/ /app/node_modules/
+COPY --from=openclaw-production --chown=node:node /app/packages/ /app/packages/
+COPY --from=openclaw-production --chown=node:node /tmp/runtime-extension-sources/ /app/extensions/
+COPY --from=openclaw-production --chown=node:node /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml /app/
+COPY --from=openclaw-production --chown=node:node /tmp/openclaw-build-files.json /app/openclaw-build-files.json
+COPY --from=openclaw-build --chown=node:node /app/docker-entrypoint.mjs /app/docker-entrypoint.mjs
+COPY --from=openclaw-build --chmod=0644 /tmp/openclaw-slack-routing.patch /etc/openclaw-slack-routing.patch
+COPY scripts/check-slack-routing.ts /usr/local/lib/openclaw-railway/check-slack-routing.ts
+RUN node /usr/local/lib/openclaw-railway/check-slack-routing.ts runtime /app /etc/openclaw-slack-routing.patch \
+ && test "$(node -p 'require("/app/package.json").version')" = "$(node -p 'require("/app/dist/build-info.json").version')"
 
 # Railway mounts volumes owned by root, so the container starts as root only
 # long enough for scripts/entrypoint.sh to prepare /data. The entrypoint then
 # drops to the image's unprivileged `node` user before OpenClaw runs.
 # hadolint ignore=DL3002,DL3066
 USER root
+
+# Worker threads resolve SDK imports through the exact packaged host. Install
+# the self-link after pruning so directory walks cannot recurse through it.
+COPY scripts/check-runtime-workers.ts /usr/local/lib/openclaw-railway/check-runtime-workers.ts
+RUN ln -s /app /app/node_modules/openclaw \
+ && node /usr/local/lib/openclaw-railway/check-runtime-workers.ts /app
 
 # The Gateway listens on loopback only (gateway.tailscale.mode=serve requires
 # it), on 18789. Tailscale Serve, which OpenClaw manages, is the only way in.
@@ -24,6 +130,8 @@ USER root
 # OPENCLAW_SUPERVISOR_MODE=external tells OpenClaw that Railway owns the process
 # lifecycle, which refuses in-place self-updates and service installs.
 ENV OPENCLAW_HOME=/data \
+    XDG_CACHE_HOME=/tmp \
+    OPENCLAW_DOCKER_ACTIVATION_RECEIPT=/data/.openclaw/railway-image-activation.json \
     OPENCLAW_GATEWAY_PORT=18789 \
     OPENCLAW_SUPERVISOR_MODE=external \
     OPENCLAW_NO_AUTO_UPDATE=1
@@ -142,7 +250,7 @@ RUN mv /home/linuxbrew/.linuxbrew /opt/homebrew-seed \
 
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
 
-# The Gateway's name in OpenClaw's machine picker. OpenClaw 2026.10.3 falls back
+# The Gateway's name in OpenClaw's machine picker. OpenClaw 2026.10.5 falls back
 # to the container hostname, which Railway changes on every deploy; this patch
 # reads OPENCLAW_MACHINE_DISPLAY_NAME first. The template asks for it, and the
 # entrypoint derives the Tailscale machine name from it (tailscale-hostname.mjs);
@@ -178,6 +286,7 @@ RUN chmod 0444 /etc/openclaw-railway/openclaw.seed.json /usr/local/lib/openclaw-
 # see scripts/as-node.sh.
 ENV HOME=/root \
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    NPM_CONFIG_CACHE=/tmp/npm \
     HOMEBREW_NO_ANALYTICS=1 \
     HOMEBREW_NO_ENV_HINTS=1 \
     HOMEBREW_CACHE=/tmp/homebrew
@@ -209,4 +318,4 @@ ENTRYPOINT ["/usr/local/bin/openclaw-railway-entrypoint", "/usr/bin/tini", "-s",
 # --bind, --tailscale, and --auth pin the network-facing settings so a later
 # config edit or onboarding run cannot expose the Gateway differently or make it
 # unauthenticated.
-CMD ["node", "openclaw.mjs", "gateway", "--bind", "loopback", "--tailscale", "serve", "--auth", "token"]
+CMD ["node", "openclaw.mjs", "--select-bundled-plugin", "acpx", "--select-bundled-plugin", "slack", "--select-bundled-plugin", "lobster", "--select-bundled-plugin", "firecrawl", "--select-bundled-plugin", "exa", "--select-bundled-plugin", "typesafe", "gateway", "--bind", "loopback", "--tailscale", "serve", "--auth", "token"]

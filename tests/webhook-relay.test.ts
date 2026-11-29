@@ -164,17 +164,6 @@ test("a streamed body that passes the limit is refused (413)", async () => {
   assert.equal(received.length, 0);
 });
 
-test("lockout follows the last X-Forwarded-For entry, which Railway's edge appends", async () => {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    // A client can prepend anything, and set X-Real-IP; neither changes the caller.
-    await post("/hooks/wake", { "x-forwarded-for": `198.51.100.${attempt}, 203.0.113.7`, "x-real-ip": `192.0.2.${attempt}` });
-  }
-  const locked = await post("/hooks/wake", { authorization: `Bearer ${hooksToken}`, "x-forwarded-for": "203.0.113.7" });
-  assert.equal(locked.status, 429);
-  const other = await post("/hooks/wake", { authorization: `Bearer ${hooksToken}`, "x-forwarded-for": "203.0.113.8" });
-  assert.equal(other.status, 200);
-});
-
 test("rejected Gmail pushes never lock a caller out", async () => {
   for (let attempt = 0; attempt < 25; attempt += 1) {
     const response = await post("/gmail-pubsub?token=wrong", { "x-forwarded-for": "64.233.160.1", "content-type": "application/json" });

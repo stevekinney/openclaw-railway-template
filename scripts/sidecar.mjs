@@ -122,7 +122,7 @@ const server = createServer(async (request, response) => {
   try {
     path = new URL(request.url, "http://relay").pathname;
   } catch {
-    response.writeHead(400).end();
+    response.writeHead(400).end("invalid request target\n");
     return;
   }
   if (!probePaths.has(path) || !["GET", "HEAD"].includes(request.method)) {
