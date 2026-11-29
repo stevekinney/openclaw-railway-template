@@ -326,7 +326,7 @@ check "the Tailscale machine name defaults to openclaw" \
 check "the image turns a display name into a machine name (My Gateway -> my-gateway)" \
   '[ "$(docker exec "$gateway" node /usr/local/lib/openclaw-railway/tailscale-hostname.mjs "My Gateway")" = my-gateway ]'
 check "the display-name patch is applied to OpenClaw's machine-name fallback" \
-  'docker exec "$gateway" sh -c "grep -l OPENCLAW_MACHINE_DISPLAY_NAME /app/dist/machine-name-*.mjs"'
+  'docker exec "$gateway" sh -c "grep -rl --include=*.js --include=*.mjs --exclude-dir=node_modules --exclude-dir=extensions OPENCLAW_MACHINE_DISPLAY_NAME /app/dist"'
 check "HOME is on the volume in a root shell too" '[ "$(docker exec "$gateway" sh -c "echo \$HOME")" = /data/home ]'
 docker exec "$gateway" as-node sh -c 'echo kept > "$HOME/persist-check"'
 gateway_cli config set gateway.controlUi.communityInvite false >/dev/null 2>&1
