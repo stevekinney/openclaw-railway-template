@@ -131,9 +131,18 @@ export async function composeSourceLockfile(root: string): Promise<void> {
   const plugins = [...BUNDLED_PLUGIN_IDS];
   const beforeLock = readLock();
   const composedLock = structuredClone(beforeLock);
-  const cleanup = await preparePackageBundledPlugins(root, plugins, (error: Error) => {
-    throw error;
-  });
+  // OpenClaw 2026.11's Docker prune composes retained excluded plugins into the
+  // root manifest itself. Compose here only when that has not happened, and never
+  // accept a partial composition.
+  const { collectRootPackageExcludedExtensionDirs } = await import(pathToFileURL(join(root, "scripts/lib/root-package-bundled-plugin-excludes.mjs")).href);
+  const excluded: Set<string> = collectRootPackageExcludedExtensionDirs({ cwd: root });
+  const pending = plugins.filter((pluginId) => excluded.has(pluginId));
+  assert(pending.length === 0 || pending.length === plugins.length, `The root manifest composed only some selected plugins; still excluded: ${pending.join(", ")}`);
+  const cleanup = pending.length > 0
+    ? await preparePackageBundledPlugins(root, plugins, (error: Error) => {
+        throw error;
+      })
+    : async () => {};
   try {
     const manifest = readObject(join(root, "package.json"));
     composeLockfileRootImporter(composedLock.application, manifest, plugins);
