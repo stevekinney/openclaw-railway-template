@@ -123,7 +123,9 @@ For another provider, set its key variable instead (for example
 ### Option B (quicker): connect it in the dashboard
 
 On **Settings → Model Setup** (or **Models**), choose **Connect provider**,
-pick the provider, and paste the key. No CLI and no redeploy.
+pick the provider, and paste the key. No CLI and no redeploy. Saving the key
+only adds a credential: then choose a model from that provider as the default,
+and send a test message in the chat to check that the agent answers.
 
 This stores the key itself, not a reference: OpenClaw writes it to the agent's
 auth profile in SQLite on the `/data` volume, in plaintext, where Railway
@@ -139,15 +141,15 @@ A, whichever option you chose). Keep the token in your Keychain, then point the
 app at the Gateway:
 
 ```bash
-railway variable list --service openclaw --json | jq -j .OPENCLAW_GATEWAY_TOKEN | \
-  security add-generic-password -U -a openclaw-railway -s openclaw-railway-gateway-token -w "$(cat)"
+token="$(railway variable list --service openclaw --json | jq -er '.OPENCLAW_GATEWAY_TOKEN // empty')" && \
+  security add-generic-password -U -a openclaw-railway -s openclaw-railway-gateway-token -w "$token"; unset token
 security find-generic-password -s openclaw-railway-gateway-token -w | tr -d '\n' | \
   /Applications/OpenClaw.app/Contents/MacOS/openclaw-mac primary set \
     --direct-url wss://<machine-name>.<your-tailnet>.ts.net --token-stdin
 ```
 
-If `jq` prints nothing, the variable is sealed (Railway never returns sealed
-values to `railway variable list`). Open the service's **Variables** tab in the
+If the first command fails and leaves the Keychain untouched, the variable is
+sealed (Railway returns `null` for sealed values in `railway variable list`). Open the service's **Variables** tab in the
 dashboard instead and reveal the value if it isn't sealed. A sealed token can't
 be read back at all: set a new one, which also means updating the Keychain item
 ([Rotate the token](DEPLOYMENT.md#rotate-the-token)).
@@ -180,15 +182,16 @@ with full access.
 ## 7. Finish
 
 - **Tailscale:** if you didn't tag the machine, disable its key expiry in the
-  admin console, or it leaves your tailnet after 180 days
+  admin console, or it leaves your tailnet when its node key expires (180 days
+  unless your tailnet sets a shorter period)
   ([why](TAILSCALE.md#auth-key-settings)).
 - **Telegram (optional):** see [DEPLOYMENT.md](DEPLOYMENT.md#10-connect-telegram).
 - **Backups:** the volume holds your state and the Tailscale node key. Railway's
   scheduled volume backups (`openclaw` → **Backups** → Daily) were not available
   on the Hobby plan, and Railway's backup docs don't say which plans include
-  them, so check the tab on yours. An OpenClaw archive (`openclaw backup
-  create`) works on any plan and is the alternative; see
-  [UPGRADING.md](UPGRADING.md#back-up).
+  them, so check the tab on yours. An OpenClaw archive works on any plan and is the alternative; create it with
+  the command in [UPGRADING.md](UPGRADING.md#back-up), which writes to a
+  directory the `node` user can write (`/app`, the default, isn't).
 - **Audit:** `railway ssh --service openclaw -- openclaw security audit` should
   report 0 critical and one expected warning, `gateway.trusted_proxies_missing`
   ([why](SECURITY.md#security-audit)).

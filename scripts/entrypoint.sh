@@ -195,7 +195,7 @@ if [ -z "$without_tailscale" ]; then
     sleep 0.5
   done
 
-  approval_needed="this machine is logged in to Tailscale but waits for approval, because your tailnet requires device approval. Approve it on the admin console's Machines page (or use a pre-approved auth key), then redeploy."
+  approval_needed="this machine is logged in to Tailscale but waits for approval, because your tailnet requires device approval. Approve it on the admin console's Machines page, then redeploy. A new auth key isn't used while this approval is pending."
   [ "$state" != NeedsMachineAuth ] || fail "$approval_needed"
 
   # TS_AUTHKEY is used once: on first boot, or after the node was removed from

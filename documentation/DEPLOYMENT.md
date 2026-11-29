@@ -131,14 +131,6 @@ and save the printed value in a password manager.) Seal the token in the
 dashboard (Variables → ⋯ → Seal) if you don't need to read it back; a sealed
 value can't be read by `railway variable list` or the dashboard afterwards.
 
-### Rotate the token
-
-Run the same commands again. `-U` replaces the Keychain item, and without
-`--skip-deploys` Railway redeploys with the new token. Then update every client
-that holds the old one: the Mac app (`openclaw-mac primary set …`, step 8),
-and any other client or script. Paired devices keep their own device tokens; to
-cut one off, revoke it ([SECURITY.md](SECURITY.md#rotating-credentials)).
-
 Name the Gateway. The display name is shown in OpenClaw's apps, and its
 lowercase, hyphenated form is the machine name, which names the Tailscale
 machine and the address (`My Gateway` →
@@ -183,6 +175,23 @@ curl -fsS https://<machine-name>.<your-tailnet>.ts.net/healthz   # {"ok":true,"s
 The first HTTPS request to a new machine takes about 15 seconds while Tailscale
 issues its certificate. If the name was already taken, the machine has a `-1`
 suffix and the address follows; OpenClaw picks up the real name itself.
+
+### Rotate the token
+
+Replace the Keychain item and set the new token, this time without
+`--skip-deploys`, so Railway redeploys and the Gateway starts using it (until
+then, the running Gateway keeps the old one):
+
+```bash
+security add-generic-password -U -a openclaw-railway -s openclaw-railway-gateway-token -w "$(openssl rand -hex 32)"
+security find-generic-password -s openclaw-railway-gateway-token -w | tr -d '\n' | \
+  railway variable set OPENCLAW_GATEWAY_TOKEN --stdin --service openclaw
+```
+
+When the deploy is green, update every client that holds the old token: the
+Mac app (`openclaw-mac primary set …`, step 8), and any other client or script.
+Paired devices keep their own device tokens; to cut one off, revoke it
+([SECURITY.md](SECURITY.md#rotating-credentials)).
 
 ## 4. Choose an AI provider
 

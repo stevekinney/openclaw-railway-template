@@ -14,9 +14,12 @@ Two names appear throughout these guides:
   template asks for (`My Gateway`). OpenClaw's apps show it in their machine
   picker, as typed.
 - The **machine name** is the Tailscale DNS label derived from it
-  (`my-gateway`), and it is what `<machine-name>` stands for in addresses and
-  commands. It is `TS_HOSTNAME` in the container, and it is chosen once, when
-  Tailscale first logs in. Without a display name, both are `openclaw`.
+  (`my-gateway`). The container asks for it as `TS_HOSTNAME` when Tailscale
+  first logs in, but Tailscale assigns the final name: `my-gateway-1` if the
+  name is taken, or whatever you rename the machine to in the admin console.
+  `<machine-name>` in addresses and commands means the assigned name, which
+  the deploy log's `the Gateway will be at` line shows on every start. Without
+  a display name, both start as `openclaw`.
 
 There is no plaintext fallback port: the Gateway listens only on loopback, and
 Serve needs tailnet HTTPS certificates. Browsers that reach the address sign in
@@ -107,7 +110,9 @@ This is the one place these are explained; the other guides link here.
   Tagged machines don't expire and get only the access your policy grants them.
 - **Expiration: 1 day.** The key only has to last until the first deploy.
 - **Key expiry of the machine.** An untagged machine belongs to your user and
-  its node key expires after 180 days unless you disable key expiry for it in
+  its node key expires after the tailnet's key expiry period (180 days by
+  default; an administrator can shorten it under **Settings → Device
+  management**) unless you disable key expiry for it in
   the admin console (**Machines → ⋯ → Disable key expiry**). When it expires the
   container is logged out and refuses to start until it gets a new `TS_AUTHKEY`.
 

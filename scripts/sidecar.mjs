@@ -101,7 +101,7 @@ function watchTailscale() {
     loggedOutChecks = state === "NeedsLogin" || state === "NeedsMachineAuth" ? loggedOutChecks + 1 : 0;
     if (loggedOutChecks < 3) return;
     if (canLogIn && state === "NeedsLogin") {
-      console.error("openclaw-railway: Tailscale is logged out (the node key expired or the machine was removed); restarting to log in again with TS_AUTHKEY");
+      console.error("openclaw-railway: Tailscale is logged out (the node key expired or the machine was removed); restarting to log in again with TS_AUTHKEY (a single-use key that already logged in fails; set a new TS_AUTHKEY then)");
       clearInterval(timer);
       process.kill(1, "SIGTERM");
     } else if (Date.now() - lastWarning > 30 * 60_000) {
