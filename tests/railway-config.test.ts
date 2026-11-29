@@ -114,10 +114,11 @@ test("npm download caches use container storage in both deployment definitions",
   assert.match(environmentInstructions, /(?:^|\s)NPM_CONFIG_CACHE=\/tmp\/npm(?:\s|$)/);
 });
 
-test("the baseline explicitly allows heartbeat DMs without selecting a delivery destination", async () => {
+test("the baseline carries no heartbeat configuration, which OpenClaw 2026.11 retired", async () => {
   const seed = JSON.parse(await readFile(new URL("../config/openclaw.seed.json", import.meta.url), "utf8"));
-  assert.equal(seed.agents?.defaults?.heartbeat?.directPolicy, "allow");
-  assert.equal(seed.agents?.defaults?.heartbeat?.target, undefined);
+  // Doctor refuses startup until retired heartbeat keys become an automation.
+  assert.equal(seed.agents?.defaults?.heartbeat, undefined);
+  assert.equal(JSON.stringify(seed).includes("heartbeat"), false);
 });
 
 test("no service is exposed publicly", () => {

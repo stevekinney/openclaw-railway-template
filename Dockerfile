@@ -1,24 +1,24 @@
 # syntax=docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
 
-FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS runtime-node
+FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS runtime-node
 
 # Tailscale runs inside this container, next to the Gateway; only its two
 # binaries are taken from the official image. Dependabot tracks this pin.
 FROM tailscale/tailscale:v1.102.5@sha256:c507f3a2a6ab1cabd8d809b98edeb41edbd5c3fb6ad9632ffd098b4c7d0b4065 AS tailscale
 
 # The release supplies the base image and existing plugin selection.
-FROM ghcr.io/openclaw/openclaw:2026.10.5@sha256:f40d1e66fd14d8c5b49c832f4100f83b53fdc01f5108f7db11de38fd0ee6dbe5 AS openclaw-release
+FROM ghcr.io/openclaw/openclaw:2026.11.11@sha256:e95d5738f09fb8b84f3be0d2622325d4cbf8ff6bfbb0ff5b737bb3a6bb969fa6 AS openclaw-release
 
 # Rebuild the pinned release with the reviewed cold-capture engine fix. Keep the
 # patch tied to this source revision; an upstream upgrade must revalidate it.
-FROM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS bun
-FROM node:24-bookworm@sha256:64af3819f9275802414d7cdc38c27e9d82bd564dec4d4da87d008255d36c63b4 AS openclaw-source
+FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS bun
+FROM node:24.22.1-trixie@sha256:e8bc2eedd0e82fb45a4d9a68aff03d1fbe478fc5794a67d7dc06b72a2caaa2ec AS openclaw-source
 WORKDIR /app
-ENV GIT_COMMIT=1b58cb9a1b4f4353e1add63c8506db4d890962e8 \
+ENV GIT_COMMIT=a257c0f4d6bcc313d116427963d884add5aad17f \
     OPENCLAW_RUN_NODE_SKIP_DTS_BUILD=1 \
     OPENCLAW_PREFER_PNPM=1 \
     OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB=4352
-ADD --checksum=sha256:3f3f54c80914d8de5f5370ec417cece495d9dd9a2d329b36b63764bafa80d2c7 https://codeload.github.com/openclaw/openclaw/tar.gz/1b58cb9a1b4f4353e1add63c8506db4d890962e8 /tmp/openclaw-source.tar.gz
+ADD --checksum=sha256:203289394d6aa14aad6fbe06ca57ab03a7c58294011d8a02b5880675b6f84323 https://codeload.github.com/openclaw/openclaw/tar.gz/a257c0f4d6bcc313d116427963d884add5aad17f /tmp/openclaw-source.tar.gz
 RUN tar -xzf /tmp/openclaw-source.tar.gz --strip-components=1 -C /app \
  && rm /tmp/openclaw-source.tar.gz \
  && corepack enable
@@ -27,7 +27,7 @@ COPY --from=openclaw-release /app/dist/build-info.json /tmp/release-build-info.j
 COPY scripts/check-slack-routing.ts /tmp/check-slack-routing.ts
 RUN node /tmp/check-slack-routing.ts identity /app /tmp/release-build-info.json
 COPY scripts/openclaw-plugin-capture.patch /tmp/openclaw-plugin-capture.patch
-ADD --checksum=sha256:1d572eb84e2a12c88c23848a97238bb18ad4a131f395aff9b3f57b3e3a42cb3f https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/ee274d16a87536b97770260fa17f08ee7e80af68/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
+ADD --checksum=sha256:54e23a8427f496fc57c0369f797f4d2978dc66e6a4c1ec7ce09022fa52451b04 https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/8a0243b47c213ab2723a378216f656372b78d894/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
 RUN git apply --check /tmp/openclaw-plugin-capture.patch \
  && git apply /tmp/openclaw-plugin-capture.patch \
  && git apply --check /tmp/openclaw-slack-routing.patch \

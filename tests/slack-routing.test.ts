@@ -17,9 +17,9 @@ function fixture(run: (root: string, patch: string, release: string) => void): v
       mkdirSync(join(root, "dist/extensions", pluginId), { recursive: true });
       writeFileSync(join(root, "dist/extensions", pluginId, "package.json"), JSON.stringify({ version: "1.0.0" }));
     }
-    writeFileSync(join(root, "package.json"), JSON.stringify({ version: "1.0.0", type: "module", dependencies: { zod: "4.6.6" } }));
+    writeFileSync(join(root, "package.json"), JSON.stringify({ version: "1.0.0", type: "module", dependencies: { zod: "4.6.7" } }));
     mkdirSync(join(root, "node_modules/zod"), { recursive: true });
-    writeFileSync(join(root, "node_modules/zod/package.json"), JSON.stringify({ name: "zod", version: "4.6.6" }));
+    writeFileSync(join(root, "node_modules/zod/package.json"), JSON.stringify({ name: "zod", version: "4.6.7" }));
     writeFileSync(join(root, "node_modules/zod/index.js"), "");
     for (const owner of ["ui", "packages/markdown-core", "packages/mermaid-renderer"]) {
       mkdirSync(join(root, owner), { recursive: true });
@@ -29,14 +29,11 @@ function fixture(run: (root: string, patch: string, release: string) => void): v
       ["node_modules/undici", "undici", "8.12.3"],
       ["node_modules/express", "express", "5.2.1"],
       ["node_modules/express/node_modules/body-parser", "body-parser", "2.4.0"],
-      ["node_modules/express/node_modules/qs", "qs", "6.16.1"],
+      ["node_modules/express/node_modules/qs", "qs", "6.17.1"],
       ["ui/node_modules/dompurify", "dompurify", "3.4.17"],
       ["ui/node_modules/markdown-it", "markdown-it", "15.0.3"],
       ["packages/markdown-core/node_modules/markdown-it", "markdown-it", "15.0.3"],
       ["packages/mermaid-renderer/node_modules/dompurify", "dompurify", "3.4.17"],
-      ["packages/mermaid-renderer/node_modules/mermaid", "mermaid", "12.1.0"],
-      ["packages/mermaid-renderer/node_modules/mermaid/node_modules/dompurify", "dompurify", "3.4.17"],
-      ["packages/mermaid-renderer/node_modules/mermaid/node_modules/katex", "katex", "0.18.2"],
     ] as const;
     for (const [path, name, version] of dependencies) {
       mkdirSync(join(root, path), { recursive: true });
@@ -76,7 +73,7 @@ test("checks the builder's resolved Zod before a runtime build exists", () => {
     const script = fileURLToPath(new URL("../scripts/check-slack-routing.ts", import.meta.url));
     rmSync(join(root, "dist"), { recursive: true });
     execFileSync(process.execPath, [script, "dependencies", root], { stdio: "pipe" });
-    writeFileSync(join(root, "node_modules/zod/package.json"), JSON.stringify({ name: "zod", version: "4.6.5" }));
+    writeFileSync(join(root, "node_modules/zod/package.json"), JSON.stringify({ name: "zod", version: "4.6.6" }));
     assert.throws(() => execFileSync(process.execPath, [script, "dependencies", root], { stdio: "pipe" }), /approved security fix/);
   });
 });
@@ -133,21 +130,29 @@ test("rejects ACPX built from a different host version", () => {
   });
 });
 
+test("rejects a Mermaid renderer that reintroduces the mermaid dependency tree", () => {
+  fixture((root, patch) => {
+    const path = join(root, "packages/mermaid-renderer/node_modules/mermaid");
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "package.json"), JSON.stringify({ name: "mermaid", version: "12.1.0" }));
+    writeFileSync(join(path, "index.js"), "");
+    assert.throws(() => verifyRuntimeMetadata(root, patch), /unreviewed mermaid dependency/);
+  });
+});
+
 test("rejects inherited host dependencies that differ from the patched source lock", () => {
   fixture((root, patch) => {
-    writeFileSync(join(root, "node_modules/zod/package.json"), JSON.stringify({ name: "zod", version: "4.6.5" }));
+    writeFileSync(join(root, "node_modules/zod/package.json"), JSON.stringify({ name: "zod", version: "4.6.6" }));
     assert.throws(() => verifyRuntimeMetadata(root, patch), /host Zod dependency/);
   });
 });
 
 for (const [dependency, version, message] of [
-  ["node_modules/express/node_modules/qs", "6.16.0", /Express qs dependency/],
+  ["node_modules/express/node_modules/qs", "6.17.0", /Express qs dependency/],
   ["ui/node_modules/dompurify", "3.4.16", /UI DOMPurify dependency/],
   ["ui/node_modules/markdown-it", "15.0.2", /UI markdown-it dependency/],
   ["packages/markdown-core/node_modules/markdown-it", "15.0.2", /Markdown core dependency/],
   ["packages/mermaid-renderer/node_modules/dompurify", "3.4.16", /Mermaid renderer DOMPurify dependency/],
-  ["packages/mermaid-renderer/node_modules/mermaid/node_modules/dompurify", "3.4.16", /Mermaid DOMPurify dependency/],
-  ["packages/mermaid-renderer/node_modules/mermaid/node_modules/katex", "0.16.47", /Mermaid KaTeX dependency/],
   ["node_modules/undici", "8.11.2", /host Undici dependency/],
   ["node_modules/express/node_modules/body-parser", "2.3.0", /Express body-parser dependency/],
 ] as const) {
