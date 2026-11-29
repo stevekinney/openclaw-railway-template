@@ -131,7 +131,9 @@ tailscale_field() {
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
   log "source regressions"
-  docker build --progress=plain --target openclaw-source-tests .
+  # Cross-device capture tests use /dev/shm as a second filesystem, and OpenClaw
+  # refuses plugin captures with less than 512 MiB free; Docker's default is 64 MiB.
+  docker build --progress=plain --shm-size=1g --target openclaw-source-tests .
   pass "the source regressions pass"
   log "build"
   docker build --progress=plain -t "$image" .
