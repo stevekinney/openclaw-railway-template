@@ -293,7 +293,7 @@ test("requires source regressions before image verification and stops if they fa
     const environment = { ...process.env, PATH: binaries + delimiter + process.env.PATH, SKIP_BUILD: "0", DOCKER_TEST_COMMANDS: commands, FAIL_SOURCE_TESTS: "0" };
     const argumentsList = ["-eu", "-c", 'log() { :; }; pass() { :; }; image=fixture-image; ' + block];
     execFileSync("sh", argumentsList, { env: environment, stdio: "pipe" });
-    const expected = ["build --progress=plain --target openclaw-source-tests .", "build --progress=plain -t fixture-image ."];
+    const expected = ["build --progress=plain --shm-size=1g --target openclaw-source-tests .", "build --progress=plain -t fixture-image ."];
     assert.deepEqual(readFileSync(commands, "utf8").trim().split("\n"), expected);
     rmSync(commands);
     assert.throws(() => execFileSync("sh", argumentsList, { env: { ...environment, FAIL_SOURCE_TESTS: "1" }, stdio: "pipe" }));
