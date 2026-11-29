@@ -12,6 +12,8 @@ FROM ghcr.io/openclaw/openclaw:2026.10.5@sha256:f40d1e66fd14d8c5b49c832f4100f83b
 # Rebuild the pinned release with the reviewed cold-capture engine fix. Keep the
 # patch tied to this source revision; an upstream upgrade must revalidate it.
 FROM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS bun
+# Node 25 and later no longer bundle Corepack, which pnpm comes from here, so
+# the build installs a pinned release of it.
 FROM node:26-bookworm@sha256:fa52d1669505e29b58c042875b1d65c229e0787a3610fd52869b22b68e480853 AS openclaw-source
 WORKDIR /app
 ENV GIT_COMMIT=1b58cb9a1b4f4353e1add63c8506db4d890962e8 \
@@ -21,6 +23,7 @@ ENV GIT_COMMIT=1b58cb9a1b4f4353e1add63c8506db4d890962e8 \
 ADD --checksum=sha256:3f3f54c80914d8de5f5370ec417cece495d9dd9a2d329b36b63764bafa80d2c7 https://codeload.github.com/openclaw/openclaw/tar.gz/1b58cb9a1b4f4353e1add63c8506db4d890962e8 /tmp/openclaw-source.tar.gz
 RUN tar -xzf /tmp/openclaw-source.tar.gz --strip-components=1 -C /app \
  && rm /tmp/openclaw-source.tar.gz \
+ && npm install --global --no-audit --no-fund corepack@0.36.0 \
  && corepack enable
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=openclaw-release /app/dist/build-info.json /tmp/release-build-info.json
