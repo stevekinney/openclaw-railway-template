@@ -20,6 +20,7 @@
 # later, so ShellCheck cannot see where their variables are used.
 # shellcheck disable=SC2016,SC2034
 set -eu
+exec 3>&2
 
 cd "$(dirname "$0")/.."
 
@@ -30,6 +31,7 @@ run_id="openclaw-test-$$"
 network="$run_id-network"
 gateway="$run_id-gateway"
 watchdog="$run_id-watchdog"
+locked_caller="$run_id-locked-caller"
 live="$run_id-live"
 live_twin="$run_id-live-twin"
 live_hostname="openclaw-test-$$"
@@ -52,34 +54,15 @@ cleanup() {
   # ephemeral-node timeout removes them.
   docker exec "$live" as-node tailscale logout >/dev/null 2>&1 || true
   docker exec "$live_twin" as-node tailscale logout >/dev/null 2>&1 || true
-  docker rm -f "$gateway" "$watchdog" "$live" "$live_twin" >/dev/null 2>&1 || true
+  docker rm -f "$gateway" "$watchdog" "$locked_caller" "$live" "$live_twin" >/dev/null 2>&1 || true
   docker volume rm -f "$run_id-state" "$run_id-old-state" "$run_id-gmail-state" "$run_id-live-state" "$run_id-live-twin-state" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
-# The Gateway without Tailscale: loopback-only, reachable only from inside.
-start_gateway() {
-  docker run -d --name "$gateway" --network "$network" -v "$run_id-state:/data" \
-    -e OPENCLAW_GATEWAY_TOKEN="$token" -e OPENCLAW_RAILWAY_TEST_WITHOUT_TAILSCALE=1 \
-    -e OPENCLAW_RAILWAY_WEBHOOKS=on -e OPENCLAW_HOOKS_TOKEN="$hooks_token" \
-    "$image" node openclaw.mjs gateway --bind loopback --tailscale off --auth token >/dev/null
-}
 
-# Prints the status of a request to the webhook routes on PORT (8080), made from
-# another container on the network, the way Railway's edge delivers it when the
-# service has a domain. Extra arguments are name=value request headers; METHOD
-# overrides POST and BODY_BYTES sends a body of that many bytes.
-relay_status() {
-  path="$1"
-  shift
-  docker run --rm --network "$network" --entrypoint node "$image" -e '
-    const [method, url, size, ...pairs] = process.argv.slice(1);
-    const headers = { "content-type": "application/json", ...Object.fromEntries(pairs.map((pair) => pair.split(/=(.*)/s).slice(0, 2))) };
-    const body = method === "POST" ? (Number(size) > 0 ? "x".repeat(Number(size)) : JSON.stringify({ text: "relay test", mode: "next-heartbeat", agentId: "main" })) : undefined;
-    fetch(url, { method, headers, body }).then((response) => console.log(response.status), () => console.log("unreachable"));
-  ' "${METHOD:-POST}" "http://$(container_address "$gateway"):8080$path" "${BODY_BYTES:-0}" "$@"
-}
+. tests/webhook-image.test.sh
+. tests/image-admission.test.sh
 
 container_address() {
   docker inspect -f "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}" "$1"
@@ -115,10 +98,14 @@ wait_for_startup() {
   attempt=0
   while [ "$attempt" -lt 60 ]; do
     [ "$(remote_status /startupz 2>/dev/null || true)" = 200 ] && return 0
+    [ "$(docker inspect -f "{{.State.Running}}" "$gateway")" = true ] || break
     attempt=$((attempt + 1))
     sleep 2
   done
-  docker logs "$gateway" 2>&1 | tail -30
+  # check() hides command output; keep failed-start diagnostics on a separate
+  # descriptor so CI records the refusal before cleanup removes the container.
+  docker inspect --format '{{json .State}}' "$gateway" >&3
+  docker logs --tail 100 "$gateway" >&3 2>&3
   return 1
 }
 
@@ -143,24 +130,33 @@ tailscale_field() {
 }
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
+  log "source regressions"
+  docker build --progress=plain --target openclaw-source-tests .
+  pass "the source regressions pass"
   log "build"
-  docker build -q -t "$image" . >/dev/null
+  docker build --progress=plain -t "$image" .
   pass "the image builds"
 fi
 
+log "startup security"
+sh tests/startup-security.test.sh "$image"
+
 docker network create "$network" >/dev/null
 
-log "versions"
-pinned_version="$(sed -n 's|^FROM ghcr.io/openclaw/openclaw:\([^@]*\)@sha256:.*|\1|p' Dockerfile)"
-installed_version="$(docker run --rm --entrypoint node "$image" /app/openclaw.mjs --version | sed -n 's/^OpenClaw \([^ ]*\).*/\1/p')"
-check "installed OpenClaw ($installed_version) matches the Dockerfile pin ($pinned_version)" \
-  '[ -n "$pinned_version" ] && [ "$pinned_version" = "$installed_version" ]'
-pinned_tailscale="$(sed -n 's|^FROM tailscale/tailscale:v\([^@]*\)@sha256:.* AS tailscale$|\1|p' Dockerfile)"
-installed_tailscale="$(docker run --rm --entrypoint tailscale "$image" version | head -1)"
-check "installed Tailscale ($installed_tailscale) matches the Dockerfile pin ($pinned_tailscale)" \
-  '[ -n "$pinned_tailscale" ] && [ "$pinned_tailscale" = "$installed_tailscale" ]'
+run_image_admission_checks
 
 log "bundled tools"
+check "npm keeps downloaded packages in container storage" \
+  'npm_cache_directory="$(docker run --rm --user node --entrypoint node "$image" /app/node_modules/npm/bin/npm-cli.js config get cache --workspaces=false)" && [ "$npm_cache_directory" = /tmp/npm ]'
+check "the runtime npm cache is writable as node" \
+  'docker run --rm --user node --entrypoint sh "$image" -c '\''
+    set -eu
+    cache_directory="$(npm config get cache --workspaces=false)"
+    mkdir -p "$cache_directory"
+    probe="$cache_directory/.openclaw-railway-cache-test-$$"
+    : > "$probe"
+    rm -f "$probe"
+  '\'''
 check "the GitHub CLI is installed for GitHub connections and runs as node" \
   'docker run --rm --user node --entrypoint gh "$image" --version | grep -E "^gh version [0-9]"'
 for tool_check in "gog --version" "jq --version" "tmux -V" "codex --version" "claude --version" "command -v gog-login"; do
@@ -239,6 +235,11 @@ check "webhook routes are off (404) unless OPENCLAW_RAILWAY_WEBHOOKS is set" '[ 
 log "first boot on an empty volume"
 start_gateway
 check "/startupz returns 200 through the health relay" 'wait_for_startup'
+check "first boot completes full Doctor activation exactly once" \
+  '[ "$(docker logs "$gateway" 2>&1 | grep -c "OpenClaw image activation: Doctor completed successfully")" = 1 ]'
+activation_receipt="$(docker exec "$gateway" cat /data/.openclaw/railway-image-activation.json)"
+check "activation is recorded in a private node-owned receipt" \
+  '[ "$(docker exec "$gateway" stat -c "%U %a" /data/.openclaw/railway-image-activation.json)" = "node 600" ]'
 check "the baseline config is written on first boot" \
   'docker logs "$gateway" 2>&1 | grep -F "created /data/.openclaw/openclaw.json from the baseline config"'
 check "the config is in local mode with an env-referenced token" \
@@ -310,39 +311,7 @@ audit_problems() {
 check "the security audit has no critical findings and no warnings beyond trusted_proxies_missing" \
   '[ "$(audit_problems)" = "warn gateway.trusted_proxies_missing" ]'
 
-log "webhook routes on PORT (public only with a Railway domain)"
-gateway_cli config set hooks.enabled true >/dev/null 2>&1
-gateway_cli config set hooks.token '${OPENCLAW_HOOKS_TOKEN}' >/dev/null 2>&1
-gateway_cli config set hooks.allowedAgentIds '["main"]' --strict-json >/dev/null 2>&1
-attempt=0
-until [ "$(relay_status /hooks/wake "authorization=Bearer $hooks_token")" = 200 ] || [ "$attempt" -ge 20 ]; do
-  sleep 1
-  attempt=$((attempt + 1))
-done
-check "a hook with the token in an Authorization header reaches the Gateway (200)" \
-  '[ "$(relay_status /hooks/wake "authorization=Bearer $hooks_token")" = 200 ]'
-check "a hook with the token in x-openclaw-token reaches the Gateway (200)" \
-  '[ "$(relay_status /hooks/wake "x-openclaw-token=$hooks_token")" = 200 ]'
-check "a hook with the token as the last path segment reaches the Gateway (200)" \
-  '[ "$(relay_status "/hooks/wake/$hooks_token")" = 200 ]'
-check "a hook without the token is refused by the relay (401)" '[ "$(relay_status /hooks/wake)" = 401 ]'
-check "a hook with a wrong path token is refused (401)" '[ "$(relay_status /hooks/wake/not-the-token)" = 401 ]'
-check "spoofed forwarded and Tailscale identity headers are stripped, not trusted (200)" \
-  '[ "$(relay_status /hooks/wake "authorization=Bearer $hooks_token" tailscale-user-login=someone@example.com x-forwarded-for=100.64.0.9)" = 200 ]'
-check "GET is refused (404)" '[ "$(METHOD=GET relay_status /hooks/wake)" = 404 ]'
-for path in / /control-ui-config.json /v1/models; do
-  check "the relay refuses $path (404)" '[ "$(relay_status "$path" "authorization=Bearer $hooks_token")" = 404 ]'
-done
-check "the relay refuses a path that climbs out of /hooks (404)" \
-  '[ "$(relay_status "/hooks/../control-ui-config.json/$hooks_token")" = 404 ]'
-check "a body over 1 MiB is refused (413)" \
-  '[ "$(BODY_BYTES=2000000 relay_status /hooks/wake "authorization=Bearer $hooks_token")" = 413 ]'
-for attempt in $(seq 1 20); do relay_status /hooks/wake x-forwarded-for=203.0.113.7 >/dev/null; done
-check "20 failures from one caller lock that caller out (429)" \
-  '[ "$(relay_status /hooks/wake x-forwarded-for=203.0.113.7 "authorization=Bearer $hooks_token")" = 429 ]'
-check "other callers are not locked out" \
-  '[ "$(relay_status /hooks/wake x-forwarded-for=198.51.100.2 "authorization=Bearer $hooks_token")" = 200 ]'
-check "health checks still work alongside webhook routes" '[ "$(remote_status /healthz)" = 200 ]'
+run_webhook_image_checks
 
 log "state survives a restart"
 # /proc/1/environ belongs to node, so read it as node.
@@ -359,6 +328,7 @@ check "the display-name patch is applied to OpenClaw's machine-name fallback" \
 check "HOME is on the volume in a root shell too" '[ "$(docker exec "$gateway" sh -c "echo \$HOME")" = /data/home ]'
 docker exec "$gateway" as-node sh -c 'echo kept > "$HOME/persist-check"'
 gateway_cli config set gateway.controlUi.communityInvite false >/dev/null 2>&1
+install_image_worker_probe
 check "a config change made from a root shell leaves no root-owned files" '[ -z "$(root_owned_state)" ]'
 docker exec "$gateway" touch /data/.openclaw/written-by-root /data/home/written-by-root /data/tailscale/written-by-root
 start_time="$(date +%s)"
@@ -368,6 +338,11 @@ check "SIGTERM stops the Gateway cleanly (exit 0)" '[ "$(docker inspect -f "{{.S
 check "graceful stop finished in ${stop_seconds}s" '[ "$stop_seconds" -lt 30 ]'
 docker start "$gateway" >/dev/null
 check "the Gateway starts again on the same volume" 'wait_for_startup'
+check_image_worker_probe
+check "a routine restart admits state without repeating Doctor" \
+  '[ "$(docker logs "$gateway" 2>&1 | grep -c "OpenClaw image activation: Doctor completed successfully")" = 1 ] && [ "$(docker logs "$gateway" 2>&1 | grep -c "OpenClaw image activation unchanged: continuing to Gateway state admission")" = 1 ]'
+check "a routine restart preserves the activation receipt" \
+  '[ "$(docker exec "$gateway" cat /data/.openclaw/railway-image-activation.json)" = "$activation_receipt" ]'
 check "the config change persisted" '[ "$(gateway_cli config get gateway.controlUi.communityInvite)" = false ]'
 check "the baseline config was not reapplied" \
   '[ "$(docker logs "$gateway" 2>&1 | grep -c "from the baseline config")" = 1 ]'
@@ -392,6 +367,21 @@ check "the container exits when the Gateway dies, so Railway's restart policy ap
 check "the crash exit code is non-zero" '[ "$(docker inspect -f "{{.State.ExitCode}}" "$gateway")" != 0 ]'
 docker start "$gateway" >/dev/null
 check "the Gateway recovers after a crash" 'wait_for_startup'
+check "crash recovery admits state without repeating Doctor" \
+  '[ "$(docker logs "$gateway" 2>&1 | grep -c "OpenClaw image activation: Doctor completed successfully")" = 1 ] && [ "$(docker logs "$gateway" 2>&1 | grep -c "OpenClaw image activation unchanged: continuing to Gateway state admission")" = 2 ]'
+check "crash recovery preserves the activation receipt" \
+  '[ "$(docker exec "$gateway" cat /data/.openclaw/railway-image-activation.json)" = "$activation_receipt" ]'
+
+log "state survives container replacement"
+docker rm -f "$gateway" >/dev/null
+start_gateway
+check "a replacement container admits the existing volume" 'wait_for_startup'
+check "container replacement reuses activation without repeating Doctor" \
+  '! docker logs "$gateway" 2>&1 | grep -q "OpenClaw image activation: Doctor completed successfully" && [ "$(docker logs "$gateway" 2>&1 | grep -c "OpenClaw image activation unchanged: continuing to Gateway state admission")" = 1 ]'
+check "container replacement preserves the activation receipt" \
+  '[ "$(docker exec "$gateway" cat /data/.openclaw/railway-image-activation.json)" = "$activation_receipt" ]'
+check "container replacement preserves configuration and HOME files" \
+  '[ "$(gateway_cli config get gateway.controlUi.communityInvite)" = false ] && [ "$(docker exec "$gateway" cat /data/home/persist-check)" = kept ]'
 
 # The sidecar under tini, as in the real container, with tailscaled logged out.
 docker run -d --name "$watchdog" --user node -e TS_STATE_DIR=/tmp/tailscale -e TS_SOCKET=/tmp/tailscaled.sock \

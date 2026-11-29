@@ -1,14 +1,65 @@
 # Upgrading and rolling back
 
-An OpenClaw upgrade is one change: the `FROM` line in `Dockerfile` (tag and
-digest). The Gateway never updates itself in place: `OPENCLAW_SUPERVISOR_MODE=external`
-makes OpenClaw refuse self-update, and `OPENCLAW_NO_AUTO_UPDATE=1` disables
-automatic update checks and applies.
+The runtime extends the pinned OpenClaw image with a source-built capture engine patch in `scripts/openclaw-plugin-capture.patch`. `Dockerfile` pins the upstream source commit, archive checksum, Node image, Bun image, and released runtime image. The `openclaw-source-tests` Docker stage runs the capture and companion regression suites. The image test script requires this stage to pass before building and verifying the runtime image. Production builds independently inherit the same prepared source, regenerate runtime bundles and the matching Control UI, and install production dependencies from the patched source lockfile. They retain dependency audits and runtime guards without repeating the CI suites or inheriting test-generated artifacts. The release supplies the baseline plugin selection. The template also composes ACPX, Slack, Lobster, Firecrawl, Exa, and TypeSafe from the pinned source into the image, including their production dependencies. The canonical package composition updates the host manifest and artifact inventories; an offline lockfile update may add only existing locked dependencies to the root importer. Changes to resolved packages, integrity records, other importers, overrides, patches, or existing dependency entries fail the build. The production install then validates the composed manifest with the frozen lockfile. The patch removes a duplicate cold-copy hashing pass and keeps disposable plugin execution copies in container temporary storage. Warm receipt comparison verifies ordinary copied files before deciding whether to replay native bytes, so unchanged native executables are not reread. Native admission custody is shared across compiled module graphs, preserving verified receipts and artifact ownership between startup phases. Published native plugin artifacts stay on the volume, and explicit inspection storage scopes remain honored. Receipt framing, original-source verification, native admission, and capture cleanup retain their existing checks.
+
+The template also enables image activation receipts: a new OpenClaw build runs full Doctor repair before Gateway, while routine boots of that build use Gateway state admission. After an unclean container exit, admission waits within its existing budget for uncertain ownership to resolve; it never reads through a fresh foreign ownership record.
+
+The baseline explicitly sets `agents.defaults.heartbeat.directPolicy` to `allow`, preserving OpenClaw's permissive DM default. Existing configurations remain untouched. If an agent defines its own heartbeat delivery target, set its own `heartbeat.directPolicy` explicitly as well; Doctor checks authored heartbeat settings independently. This policy does not select a delivery destination or send a heartbeat.
+
+The patch also backports [Doctor's settled preflight reuse](https://github.com/openclaw/openclaw/pull/180576) and [Gateway's per-plugin startup borrowing](https://github.com/openclaw/openclaw/pull/184246). Doctor reuses its completed legacy-state scan only while configuration and plugin inventory remain unchanged and no migration is unresolved. Gateway offers the current live registry to the existing loader even when agent workspaces differ; the loader still checks each plugin's source, manifest, activation, policy, validated configuration, and lifecycle before borrowing its instance. Workspace replacements load independently. These changes remove duplicate preparation without removing checks or sharing independently owned Doctor callbacks.
+
+Gateway source acquisition prepares up to four independent external plugins at once, bounded by available CPUs. Evaluation, registration, and diagnostics remain in manifest order. Bundled, retained, and recovered plugins form ordering boundaries. Failed or retired loads join pending captures and release their resources before returning; synchronous CLI loads still acquire sources inline. Readiness waits for the complete registry. Native ESM hooks check the captured artifact directory before requesting module classification or preparation from its worker. Host modules outside that directory avoid unrelated worker calls; captured modules retain availability checks, preparation, and their existing source and native-admission owners.
+
+Codex declares the individual legacy sidecars and session indexes that its migration can modify, plus the shared SQLite database. Recovery inventory excludes read-only transcripts and unrelated session files, avoiding whole-directory captures. The source-test stage runs this inventory regression alongside the Codex worker checks.
+
+Healthy shared-state maintenance leaves `PRAGMA user_version`, schema metadata, and SQLite bytes unchanged. Real version or ownership repairs still write their metadata and pass the existing admission checks. This removes writes that changed an otherwise healthy database during every maintenance pass.
+
+Deferred legacy config repairs also preserve authored include identities when a configuration directory is addressed through a symlink. Canonical aliases used for file watching do not require duplicate write identities. Missing hashes or targets, source edits, and profile changes still refuse the prepared write.
+
+Within each database backup, Doctor reuses the committed-content digest only when the exact raw generation and complete WAL header match. Each inspection still reads and verifies the source generation and WAL header before and after; a failed inspection does not seed that database’s cache. The cache ends with the backup operation. Database discovery and backup workers use the existing private SQLite staging owner under `XDG_CACHE_HOME`, so the template's `/tmp` setting also applies to their disposable copies. Verified backup output and its final directory sync remain on `/data`. Before a full integrity scan, prepared private database images are read sequentially with a bounded buffer. The early digest grants no admission and never replaces the later content hash or either full integrity check; live source files are not prefetched. Failed or interrupted Doctor runs never record activation. The receipt is private, atomically replaced, and bound to the build, applied patch, entrypoint, profile, and state selection.
+
+Bundled workers resolve `openclaw/plugin-sdk/*` through a self-link to the exact packaged host. Keep `/app/node_modules/openclaw` linked to `/app` after pruning; parent-process SDK resolution hooks do not carry into worker threads. The image build runs a real Codex history-worker round trip and rejects missing or foreign host links, mismatched versions, and incomplete worker results.
+
+Standalone Doctor recovery captures retain the newest three sealed copies for up to 30 days. The current repair capture stays protected. Incomplete captures, captures with recorded outcomes, and update-associated recovery copies are excluded from automatic retirement. Retirement runs after a new pre-repair capture is sealed, under Doctor maintenance custody, and rechecks each candidate before deletion. This bounds repeated activation snapshots without changing update rollback evidence.
+
+A consistent backup restored with a matching activation receipt follows the same-image Gateway admission policy. Restoring state does not trigger a fresh Doctor recovery capture by itself. To require full Doctor repair and a new recovery capture after a restore, remove `/data/.openclaw/railway-image-activation.json` before starting the container.
+
+An upgrade must update the runtime image and source revision together, revalidate or remove the patch against that release, and run the image tests. The build fails if the patch no longer applies or the rebuilt version differs from the runtime image. The Gateway never updates itself in place: `OPENCLAW_SUPERVISOR_MODE=external` refuses self-update, and `OPENCLAW_NO_AUTO_UPDATE=1` disables automatic update checks and applies.
 
 **Merging to `main` deploys.** Railway builds and deploys every push to the
 branch it watches. Treat the merge of an upgrade PR as the deploy step below.
 
-## 1. Review the release
+## Slack routing companion
+
+Every image build also applies the complete Slack routing companion from `stevekinney/openclaw-plugin-slack-workspace`. `Dockerfile` pins an immutable Git commit and the patch’s SHA-256 checksum. The build verifies the upstream source commit and version against the selected release image, checks and applies both patches, runs the routing regressions and complete Slack suite, and rebuilds the selected bundled channels. Slack is selected explicitly because the upstream release excludes it. Its production dependencies use OpenClaw’s package-lock generator, which validates versions and integrity against the source pnpm lockfile, followed by `npm ci`. The image retains that production lockfile beside the Slack channel. A conflicting or incomplete upgrade fails before deployment. Never remove a gate or the routing patch to make an upgrade build pass.
+
+The final image records `slackRoutingPatchDigest` and `slackRoutingContractVersion` in `/app/dist/build-info.json`. Its runtime check activates an isolated registry through the real OpenClaw plugin loader, registers the routing hook and interactive handler, and requires a registration receipt. All six selected stock plugins must complete full registration and activation with source paths and versions matching the host. Missing dependencies, shadowed bundles, and mismatched versions reject the image. The probe blocks network access and uses disposable state. Image tests repeat the check and compare the image's digest with the Dockerfile pin.
+
+Shared runtime chunks under `/app/dist` resolve packages through `/app/dist/node_modules`. The build links each selected plugin's source-installed production packages there, while each plugin keeps its own audited dependency tree. Repeated links must resolve to the same canonical package; conflicting owners fail the build. A successful metadata inspection alone does not prove that full registration can resolve these shared imports.
+
+Select the image’s matched Slack channel once with `openclaw plugins install slack` after deploying this companion image. The supported bundled installer persists `/app/dist/extensions/slack` as both source and install path. That stable path resolves to each new image’s rebuilt channel, so an older separately installed archive cannot shadow it. Preserve the Slack account settings and the `slack-workspace` routing configuration. Verify the selected source with `openclaw plugins info slack --runtime --json`; it must identify the image’s bundled path and current release version.
+
+When upgrading OpenClaw, update the release image, source commit/archive checksum, and builder/runtime Node pins together as required by that release. Rebase the companion patch in the plugin repository, run its tests against the new source, commit and push it, then update the immutable patch URL and checksum here. Keep the image’s full test suite green before merging. A version upgrade is not complete until retained-state startup, both Slack connections, exact-session thread replies, Block Kit inputs, and archived-session fallback pass. Routing must stay enabled throughout these checks; disabling it does not satisfy the upgrade gate.
+
+## Image-owned ACPX runtime
+
+The image also builds [ACPX](https://docs.openclaw.ai/plugins/reference/acpx) from the pinned host source. Its production dependencies come from the same source lockfile, with the generated npm lockfile retained beside the plugin. The build replaces the dependency directory completely and verifies ACPX registration, source path, and version through the real host with network access blocked. Missing or mismatched ACPX bundles reject the image. The builder and final runtime verify their resolved Zod, qs through Express, DOMPurify, markdown-it, KaTeX, Undici, and Express body-parser versions. Each selected plugin dependency install must also pass `npm audit`; warnings cannot silently pass the image build.
+
+For a volume with an older separately installed ACPX package, select the image-owned copy once with `openclaw plugins install acpx --no-enable`. This preserves existing enablement while the supported installer replaces the installation record and package. Preserve ACPX configuration and session state; do not delete its state directory. Read back `openclaw plugins info acpx --runtime --json`: the source and installation path must resolve under `/app/dist/extensions/acpx`, and its version must match the host. That stable path follows later image upgrades instead of leaving an older archive on the volume in charge.
+
+The default image command selects all six matched stock plugins before Doctor starts. This replaces retained stock packages through the supported installer while preserving enablement and authored configuration. If Railway already has a custom start command, set it to the complete command below. Railway replaces the image entrypoint when a custom start command is set, so the privilege drop and `tini` must remain in the command.
+
+```sh
+openclaw-railway-entrypoint tini -s -- node /app/docker-entrypoint.mjs node /app/openclaw.mjs --select-bundled-plugin acpx --select-bundled-plugin slack --select-bundled-plugin lobster --select-bundled-plugin firecrawl --select-bundled-plugin exa --select-bundled-plugin typesafe gateway --bind loopback --tailscale serve --auth token
+```
+
+The activation adapter validates every selected bundle's image path, manifest identity, and matching host version before starting one supported `plugins install <ids...> --no-enable` command. The installer processes sources in order, with a fresh configuration read, lifecycle lease, and persistence transaction for each source. A failed source stops the batch and preserves earlier successful commits. Selection then runs full Doctor and records activation only after success. Failed or interrupted installation prevents Doctor, Gateway, and receipt publication. The receipt includes the ordered selection list, so an identical image and command reuse the completed activation on routine restarts. Changing the image, selection list, or selection order requires a new activation. Keep the verified selection command for later restarts; Railway can replay a deployment's historical command even after the service setting changes.
+
+Preserve Slack configuration and channel state. After readiness, inspect each selected plugin and verify that its source and installation path resolve under `/app/dist/extensions/<id>` and its version matches the host. The image tests also create old Lobster and Exa packages, select both image bundles in one command, and verify configuration preservation and retirement of the old recorded installation paths.
+
+Both direct npm commands and OpenClaw-managed installs keep disposable download caches in `/tmp/npm`; the installer derives this path from `XDG_CACHE_HOME=/tmp` unless an operation supplies its own cache directory. Recovery captures, published native artifacts, and plugin state remain on `/data`.
+
+## Review the release
 
 - Release notes: <https://github.com/openclaw/openclaw/releases>. The npm
   package carries the same `CHANGELOG.md` and the docs for that exact version:
@@ -18,7 +69,7 @@ branch it watches. Treat the merge of an upgrade PR as the deploy step below.
 - Pick stable releases (`latest`). Avoid `-beta` tags. OpenClaw also publishes
   an `extended-stable` line if you prefer a slower cadence.
 
-## 2. Update the pin
+## Update the pins
 
 Dependabot opens a PR for new image tags weekly (`.github/dependabot.yml`), and
 updates tag and digest together. To do it by hand:
@@ -29,10 +80,9 @@ docker buildx imagetools inspect "ghcr.io/openclaw/openclaw:$version" --format '
 # edit Dockerfile: FROM ghcr.io/openclaw/openclaw:<version>@sha256:<digest>
 ```
 
-Nothing else references the OpenClaw version. (The Tailscale binaries have
-their own `FROM … AS tailscale` line; see [Tailscale upgrades](#tailscale-upgrades).)
+Update the source revision and archive checksum in the build stage at the same time, then verify the capture patch against the new source. The Tailscale binaries have their own `FROM … AS tailscale` line; see [Tailscale upgrades](#tailscale-upgrades).
 
-## 3–4. Build and validate
+## Build and validate
 
 CI (`.github/workflows/ci.yml`) builds the image and runs `tests/image.test.sh`
 against it on every PR. Among other things, it checks that `openclaw --version`
@@ -47,7 +97,7 @@ Don't merge on red.
 To test an upgrade against a copy of real state, restore an OpenClaw backup
 archive (step 5) into a local Docker volume and start the new image on it.
 
-## 5. Back up
+## Back up
 
 Two complementary backups; take both before merging an upgrade.
 
@@ -69,19 +119,27 @@ can't write. Archives contain credentials; store them like secrets. Verified
 locally while the Gateway was running; SQLite files belonging to the bundled
 Codex runtime are archived as raw bytes with a warning.
 
-## 6. Deploy
+## Deploy
 
-Merge the PR. On start, OpenClaw's entrypoint runs `openclaw doctor --fix`
+Merge the PR. On first activation of the new build, OpenClaw's entrypoint runs `openclaw doctor --fix`
 under exclusive state ownership before the Gateway starts, which applies config
 and database migrations. Before changing a database schema, Doctor saves
 `<database>.pre-startup-migration-<id>.bak` copies beside the originals. The
-health check allows 600 seconds for this.
+health check allows 600 seconds for Doctor and Gateway startup together.
+
+Test upgrades against retained state before merging. On Railway, the 2026.10.5 upgrade spent over eight minutes in Doctor inspecting plugins and databases, then exceeded the previous 600-second health-check window during Gateway startup. A successful fresh-volume test does not verify this path. Check the full deployment's startup duration and require `/startupz` to return 200 within the configured window.
+
+The initial recovery deployment took 10 minutes 9 seconds from container start to Gateway readiness: Doctor used 7 minutes 48 seconds and Gateway startup used about 99 seconds. `HOME=/data/home` put disposable SQLite inspection snapshots on the slow persistent volume. Setting `XDG_CACHE_HOME=/tmp` reduced the next full boot to 6 minutes 21 seconds; a diagnostic repeat took 7 minutes 34 seconds. Both passed `/startupz`, and the timeout returned to 600 seconds. A controlled five-snapshot test took 32.7 seconds on the persistent volume and 3.1 seconds in `/tmp`, with matching row counts and successful integrity checks.
+
+The earlier hashing and image-activation changes reduced first activation to 6 minutes 37 seconds (including 4 minutes 7 seconds in Doctor) and a same-image restart to approximately 3 minutes 23 seconds. That restart still copied ordinary plugin dependencies onto the persistent volume. The current patch moves those disposable execution copies to temporary storage; published native artifacts retain durable storage. Measure the complete deployment against retained state after applying the patch, including a same-image restart. A passing fresh-volume test cannot establish production startup performance.
+
+Earlier phase tracing identified repeated plugin dependency capture and hashing, tracked by [OpenClaw issue #166526](https://github.com/openclaw/openclaw/issues/166526). This work is separate from schema migrations. The template patch retains source verification, independent plugin instance ownership, and recovery capture before mutation. Do not describe the entire Doctor duration as migration work or treat a longer timeout as a performance fix.
 
 If Doctor can't migrate safely, the container exits with code **78** and Railway
 keeps restarting it. Don't delete state or lock files; see
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#exit-code-78).
 
-## 7–9. Verify
+## Verify
 
 ```bash
 railway ssh --service openclaw -- openclaw --version     # the new version
