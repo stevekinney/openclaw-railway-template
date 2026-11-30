@@ -30,6 +30,7 @@ hooks_token="hooks-token-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 run_id="openclaw-test-$$"
 network="$run_id-network"
 gateway="$run_id-gateway"
+legacy_gateway="$run_id-legacy-gateway"
 watchdog="$run_id-watchdog"
 locked_caller="$run_id-locked-caller"
 live="$run_id-live"
@@ -54,8 +55,8 @@ cleanup() {
   # ephemeral-node timeout removes them.
   docker exec "$live" as-node tailscale logout >/dev/null 2>&1 || true
   docker exec "$live_twin" as-node tailscale logout >/dev/null 2>&1 || true
-  docker rm -f "$gateway" "$watchdog" "$locked_caller" "$live" "$live_twin" >/dev/null 2>&1 || true
-  docker volume rm -f "$run_id-state" "$run_id-old-state" "$run_id-gmail-state" "$run_id-live-state" "$run_id-live-twin-state" >/dev/null 2>&1 || true
+  docker rm -f "$gateway" "$legacy_gateway" "$watchdog" "$locked_caller" "$live" "$live_twin" >/dev/null 2>&1 || true
+  docker volume rm -f "$run_id-state" "$run_id-legacy-state" "$run_id-old-state" "$run_id-gmail-state" "$run_id-live-state" "$run_id-live-twin-state" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
@@ -133,8 +134,15 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   log "source regressions"
   # Cross-device capture tests use /dev/shm as a second filesystem, and OpenClaw
   # refuses plugin captures with less than 512 MiB free; Docker's default is 64 MiB.
-  docker build --progress=plain --shm-size=1g --target openclaw-source-tests .
-  pass "the source regressions pass"
+  # CI passes the key of an earlier passing run (tests/source-regression-key.sh).
+  # It is trusted only if it still matches this tree's inputs to the stage.
+  source_key="source-regressions-$(sh tests/source-regression-key.sh)"
+  if [ -n "${SOURCE_REGRESSIONS_PASSED_KEY:-}" ] && [ "$SOURCE_REGRESSIONS_PASSED_KEY" = "$source_key" ]; then
+    pass "the source regressions passed in an earlier run for these exact inputs ($source_key)"
+  else
+    docker build --progress=plain --shm-size=1g --target openclaw-source-tests .
+    pass "the source regressions pass ($source_key)"
+  fi
   log "build"
   docker build --progress=plain -t "$image" .
   pass "the image builds"
@@ -233,6 +241,31 @@ relay_without_opt_in="$(docker run --rm -e OPENCLAW_RAILWAY_TEST_WITHOUT_TAILSCA
   node /usr/local/lib/openclaw-railway/sidecar.mjs & sleep 2
   node -e "fetch(\"http://127.0.0.1:8080/hooks/x\", { method: \"POST\" }).then((response) => console.log(response.status), () => console.log(\"unreachable\"))"')"
 check "webhook routes are off (404) unless OPENCLAW_RAILWAY_WEBHOOKS is set" '[ "$relay_without_opt_in" = 404 ]'
+
+# A volume written before OpenClaw 2026.11: heartbeat settings and
+# skills.workshop, which 2026.11 rejects until Doctor migrates them. Plugin
+# installation refuses such a config, so activation must run Doctor first.
+log "activation migrates a pre-2026.11 config"
+docker run --rm -v "$run_id-legacy-state:/data" --entrypoint sh "$image" -c '
+  mkdir -p /data/.openclaw && node -e "
+    const config = JSON.parse(require(\"node:fs\").readFileSync(\"/etc/openclaw-railway/openclaw.seed.json\", \"utf8\"));
+    config.agents ??= {};
+    config.agents.defaults = { ...config.agents.defaults, heartbeat: { every: \"30m\", target: \"last\", directPolicy: \"allow\" } };
+    config.agents.entries = { ...config.agents.entries, main: { ...config.agents.entries?.main, heartbeat: { every: \"1h\" } } };
+    config.skills = { ...config.skills, workshop: { enabled: true } };
+    require(\"node:fs\").writeFileSync(\"/data/.openclaw/openclaw.json\", JSON.stringify(config));"' >/dev/null
+fresh_gateway="$gateway"
+gateway="$legacy_gateway"
+gateway_volume="$run_id-legacy-state"
+start_gateway
+# Two Doctor runs (the repair before plugin install, then activation's own).
+check "a volume with pre-2026.11 heartbeat and Skill Workshop config activates" 'wait_for_startup 300'
+check "activation repaired the legacy config before installing plugins" \
+  'docker logs "$gateway" 2>&1 | grep -q "OpenClaw image activation: Doctor completed successfully" && ! docker logs "$gateway" 2>&1 | grep -q "OpenClaw config is invalid"'
+check "the migrated config validates" 'docker exec "$gateway" openclaw config validate'
+docker rm -f "$gateway" >/dev/null
+gateway="$fresh_gateway"
+unset gateway_volume
 
 log "first boot on an empty volume"
 start_gateway

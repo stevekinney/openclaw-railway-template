@@ -4,7 +4,7 @@ The runtime extends the pinned OpenClaw image with a source-built capture engine
 
 The template also enables image activation receipts: a new OpenClaw build runs full Doctor repair before Gateway, while routine boots of that build use Gateway state admission. After an unclean container exit, admission waits within its existing budget for uncertain ownership to resolve; it never reads through a fresh foreign ownership record.
 
-OpenClaw 2026.11 retired heartbeat configuration (`agents.defaults.heartbeat`, per-agent `heartbeat`, and channel `heartbeatVisibility`). The baseline seed no longer sets a heartbeat policy. On first activation of a 2026.11 image, Doctor converts an existing heartbeat configuration into an editable automation and refuses Gateway startup until that conversion succeeds. After the upgrade, verify the converted automation's cadence, target, active hours, model, and scratch against the pre-upgrade configuration.
+OpenClaw 2026.11 retired heartbeat configuration (`agents.defaults.heartbeat`, per-agent `heartbeat`, and channel `heartbeatVisibility`). The baseline seed no longer sets a heartbeat policy. On first activation of a 2026.11 image, Doctor converts an existing heartbeat configuration into an editable automation and refuses Gateway startup until that conversion succeeds. Plugin installation refuses a config that still has those keys, so activation runs `openclaw config validate` first and, when it fails, runs Doctor before installing the selected plugins; Doctor then runs again after the install as usual. `tests/image.test.sh` boots a volume with pre-2026.11 heartbeat and `skills.workshop` settings to cover this. After the upgrade, verify the converted automation's cadence, target, active hours, model, and scratch against the pre-upgrade configuration.
 
 Doctor's settled preflight reuse ([#180576](https://github.com/openclaw/openclaw/pull/180576)), Gateway's per-plugin startup borrowing ([#184246](https://github.com/openclaw/openclaw/pull/184246)), and the plugin-generation preparation worker ([#188890](https://github.com/openclaw/openclaw/pull/188890)) are upstream since 2026.11, so the patch no longer carries them.
 
@@ -97,6 +97,8 @@ relay, and the security audit still behave. With the optional
 also logs a node in to your tailnet and checks Tailscale Serve end to end;
 Dependabot pull requests don't receive secrets, so they run the core tier only.
 Don't merge on red.
+
+The `openclaw-source-tests` stage takes most of that job, so CI runs it only when its inputs change. `tests/source-regression-key.sh` hashes the Dockerfile through the end of that stage (every base image digest, the source commit and archive checksum, the Slack routing patch checksum), the local files it copies in (the capture patch and `scripts/check-slack-routing.ts`), and the `docker build` command that runs it. A passing run records that key in the Actions cache; a later run with the same key skips the stage and says so in its log. A pin bump, a docs change, or a change to the runtime stages reuses the earlier pass; changing the patch, the source pin, a source-stage base image, or the test list reruns it. Running `tests/image.test.sh` locally always runs the stage.
 
 To test an upgrade against a copy of real state, restore an OpenClaw backup
 archive (step 5) into a local Docker volume and start the new image on it.
