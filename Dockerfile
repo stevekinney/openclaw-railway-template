@@ -198,11 +198,11 @@ RUN apt-get update \
 # gog, the Google Workspace CLI for the gog skill. Pinned release, verified
 # against the project's published checksums.
 RUN set -eu; \
-    gog_version=0.43.0; \
+    gog_version=0.44.0; \
     architecture="$(dpkg --print-architecture)"; \
     case "$architecture" in \
-      amd64) checksum=a16d4b8b917e36b96b09b30ecb7a5049d06ff1e88b856a101eec12b86b33fe05 ;; \
-      arm64) checksum=f66e3c9ab7664b7633d57d2d5303e0db75deb4045e1b32c3493c0d8ba68a70f7 ;; \
+      amd64) checksum=9e40b7e51be9162e5ab92d255376257e4d594e9e64dc360fffccd85ba4e1c0c0 ;; \
+      arm64) checksum=0346149cac6630996c69911ac7366c3c1a36d8835b23e985e90c3f8d25c7ab65 ;; \
       *) echo "no gog checksum for $architecture" >&2; exit 1 ;; \
     esac; \
     archive="/tmp/gogcli_${gog_version}_linux_${architecture}.tar.gz"; \
@@ -245,15 +245,24 @@ RUN npm ci --prefix /opt/tools --omit=dev --no-audit --no-fund \
 # the volume and update themselves; the image only pins the starting point.
 # Installed as node (Homebrew refuses root), and run once so its portable Ruby
 # is vendored into the seed and first boot needs no network.
+# A git tag can be moved after the fact, so the build also checks the commit the
+# tag resolves to against the one recorded here when the pin was chosen
+# (`git ls-remote https://github.com/Homebrew/brew refs/tags/<tag>`). Shell
+# variables, not ARGs, like the other pins.
 RUN install -d -o node -g node /home/linuxbrew
 # hadolint ignore=DL3066
 USER node
-RUN git clone --depth 1 --branch 7.0.8 https://github.com/Homebrew/brew /home/linuxbrew/.linuxbrew/Homebrew \
- && mkdir /home/linuxbrew/.linuxbrew/bin \
- && ln -s ../Homebrew/bin/brew /home/linuxbrew/.linuxbrew/bin/brew \
- && HOME=/tmp HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTO_UPDATE=1 /home/linuxbrew/.linuxbrew/bin/brew vendor-install ruby \
- && HOME=/tmp HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTO_UPDATE=1 /home/linuxbrew/.linuxbrew/bin/brew --version \
- && rm -rf /tmp/.cache
+RUN set -eu; \
+    brew_version=7.0.9; \
+    brew_commit=cdc1ca503231b9a96da64526774915d913c3ec9f; \
+    git clone --depth 1 --branch "$brew_version" https://github.com/Homebrew/brew /home/linuxbrew/.linuxbrew/Homebrew; \
+    [ "$(git -C /home/linuxbrew/.linuxbrew/Homebrew rev-parse HEAD)" = "$brew_commit" ] \
+      || { echo "Homebrew $brew_version is not commit $brew_commit" >&2; exit 1; }; \
+    mkdir /home/linuxbrew/.linuxbrew/bin; \
+    ln -s ../Homebrew/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; \
+    HOME=/tmp HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTO_UPDATE=1 /home/linuxbrew/.linuxbrew/bin/brew vendor-install ruby; \
+    HOME=/tmp HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTO_UPDATE=1 /home/linuxbrew/.linuxbrew/bin/brew --version; \
+    rm -rf /tmp/.cache
 # Back to root for the entrypoint, which drops to node itself.
 # hadolint ignore=DL3002,DL3066
 USER root
@@ -262,7 +271,7 @@ RUN mv /home/linuxbrew/.linuxbrew /opt/homebrew-seed \
 
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
 
-# The Gateway's name in OpenClaw's machine picker. OpenClaw 2026.9.8 falls back
+# The Gateway's name in OpenClaw's machine picker. OpenClaw falls back
 # to the container hostname, which Railway changes on every deploy; this patch
 # reads OPENCLAW_MACHINE_DISPLAY_NAME first. The template asks for it, and the
 # entrypoint derives the Tailscale machine name from it (tailscale-hostname.mjs);
@@ -290,20 +299,14 @@ RUN chmod 0444 /etc/openclaw-railway/openclaw.seed.json /usr/local/lib/openclaw-
  && node /app/openclaw.mjs --version \
  && tailscale version
 
-# HOME is on the volume, so tool logins and settings kept under ~ (gog's Google
-# tokens, Claude Code and Codex sessions) survive redeploys. PATH order, first
-# match wins:
-#   /usr/local/sbin          openclaw and brew wrappers; the OpenClaw CLI always
-#                            matches the image's Gateway and can't be shadowed
-#   /data/home/.local/bin    your tools on the volume: npm -g, Claude Code's
-#                            self-updating native install
-#   /home/linuxbrew/...      Homebrew on the volume
-#   /usr/local/bin, ...      the image's pinned baseline
-# NPM_CONFIG_PREFIX sends `npm install -g` to the volume instead of root-owned
-# /usr/local.
-ENV HOME=/data/home \
-    PATH=/usr/local/sbin:/data/home/.local/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/node/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    NPM_CONFIG_PREFIX=/data/home/.local \
+# Root's environment, for the entrypoint and `railway ssh` shells: HOME and PATH
+# stay off the volume, which node (and so the agent) can write; otherwise a root
+# shell could run a planted ~/.bashrc or a binary that shadows a system one.
+# The Gateway, its tools, and `as-node` commands get node's environment instead,
+# with HOME (/data/home) and npm -g, Claude Code, and Homebrew on the volume;
+# see scripts/as-node.sh.
+ENV HOME=/root \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     NPM_CONFIG_CACHE=/tmp/npm \
     HOMEBREW_NO_ANALYTICS=1 \
     HOMEBREW_NO_ENV_HINTS=1 \
@@ -330,9 +333,10 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 EXPOSE 8080
 
 # After the entrypoint drops privileges, this is the stock image's own startup:
-# tini (PID 1) -> docker-entrypoint.mjs (runs Doctor migrations) -> Gateway.
-ENTRYPOINT ["openclaw-railway-entrypoint", "tini", "-s", "--", "node", "/app/docker-entrypoint.mjs"]
+# as-node -> tini (PID 1) -> docker-entrypoint.mjs (runs Doctor migrations) -> Gateway.
+# Absolute paths: Docker looks a bare name up on PATH after mounting the volume.
+ENTRYPOINT ["/usr/local/bin/openclaw-railway-entrypoint", "/usr/bin/tini", "-s", "--", "/usr/local/bin/node", "/app/docker-entrypoint.mjs"]
 # --bind, --tailscale, and --auth pin the network-facing settings so a later
 # config edit or onboarding run cannot expose the Gateway differently or make it
 # unauthenticated.
-CMD ["node", "openclaw.mjs", "--select-bundled-plugin", "acpx", "--select-bundled-plugin", "slack", "--select-bundled-plugin", "lobster", "--select-bundled-plugin", "firecrawl", "--select-bundled-plugin", "exa", "--select-bundled-plugin", "typesafe", "gateway", "--bind", "loopback", "--tailscale", "serve", "--auth", "token"]
+CMD ["/usr/local/bin/node", "openclaw.mjs", "--select-bundled-plugin", "acpx", "--select-bundled-plugin", "slack", "--select-bundled-plugin", "lobster", "--select-bundled-plugin", "firecrawl", "--select-bundled-plugin", "exa", "--select-bundled-plugin", "typesafe", "gateway", "--bind", "loopback", "--tailscale", "serve", "--auth", "token"]
