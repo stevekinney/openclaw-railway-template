@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
 
-FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS runtime-node
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS runtime-node
 
 # Tailscale runs inside this container, next to the Gateway; only its two
 # binaries are taken from the official image. Dependabot tracks this pin.
@@ -13,7 +13,9 @@ FROM ghcr.io/openclaw/openclaw:2026.11.11@sha256:e95d5738f09fb8b84f3be0d2622325d
 # Rebuild the pinned release with the reviewed cold-capture engine fix. Keep the
 # patch tied to this source revision; an upstream upgrade must revalidate it.
 FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
-FROM node:24.22.1-trixie@sha256:e8bc2eedd0e82fb45a4d9a68aff03d1fbe478fc5794a67d7dc06b72a2caaa2ec AS openclaw-source
+# Node 25 and later no longer bundle Corepack, which pnpm comes from here, so
+# the build installs a pinned release of it.
+FROM node:26.13.1-trixie@sha256:f8e5d4bb28fa55c74f1345166a082a10b7c68f22304350c1ce0d18358ae94996 AS openclaw-source
 WORKDIR /app
 ENV GIT_COMMIT=a257c0f4d6bcc313d116427963d884add5aad17f \
     OPENCLAW_RUN_NODE_SKIP_DTS_BUILD=1 \
@@ -22,6 +24,7 @@ ENV GIT_COMMIT=a257c0f4d6bcc313d116427963d884add5aad17f \
 ADD --checksum=sha256:203289394d6aa14aad6fbe06ca57ab03a7c58294011d8a02b5880675b6f84323 https://codeload.github.com/openclaw/openclaw/tar.gz/a257c0f4d6bcc313d116427963d884add5aad17f /tmp/openclaw-source.tar.gz
 RUN tar -xzf /tmp/openclaw-source.tar.gz --strip-components=1 -C /app \
  && rm /tmp/openclaw-source.tar.gz \
+ && npm install --global --no-audit --no-fund corepack@0.36.0 \
  && corepack enable
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=openclaw-release /app/dist/build-info.json /tmp/release-build-info.json
@@ -91,6 +94,18 @@ RUN set -eu; \
 # See documentation/UPGRADING.md before changing the release pin.
 FROM openclaw-release
 COPY --from=runtime-node /usr/local/bin/node /usr/local/bin/node
+# Node 26 links libatomic, which the release image doesn't ship; only the
+# binary is copied in, so install its one missing shared library.
+# The release image runs as node here; install as root, then switch back.
+# hadolint ignore=DL3002,DL3066
+USER root
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && rm -rf /var/lib/apt/lists/* \
+ && node --version
+# hadolint ignore=DL3066
+USER node
 
 # Replace generated artifacts instead of overlaying obsolete release bundles.
 RUN rm -rf /app/dist /app/node_modules /app/packages /app/extensions
