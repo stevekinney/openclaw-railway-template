@@ -324,4 +324,4 @@ ENTRYPOINT ["/usr/local/bin/openclaw-railway-entrypoint", "/usr/bin/tini", "-s",
 # --bind, --tailscale, and --auth pin the network-facing settings so a later
 # config edit or onboarding run cannot expose the Gateway differently or make it
 # unauthenticated.
-CMD ["node", "openclaw.mjs", "--select-bundled-plugin", "acpx", "--select-bundled-plugin", "slack", "--select-bundled-plugin", "lobster", "--select-bundled-plugin", "firecrawl", "--select-bundled-plugin", "exa", "--select-bundled-plugin", "typesafe", "gateway", "--bind", "loopback", "--tailscale", "serve", "--auth", "token"]
+CMD ["/usr/local/bin/node", "openclaw.mjs", "--select-bundled-plugin", "acpx", "--select-bundled-plugin", "slack", "--select-bundled-plugin", "lobster", "--select-bundled-plugin", "firecrawl", "--select-bundled-plugin", "exa", "--select-bundled-plugin", "typesafe", "gateway", "--bind", "loopback", "--tailscale", "serve", "--auth", "token"]

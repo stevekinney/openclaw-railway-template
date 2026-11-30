@@ -48,7 +48,7 @@ test("openclaw runs one volume-backed, health-checked Gateway", () => {
   assert.equal(openclaw.build?.dockerfilePath, "Dockerfile");
   assert.equal(instanceCount(openclaw), 1);
   const startCommand = String(openclaw.deploy?.startCommand ?? "");
-  assert.match(startCommand, /^openclaw-railway-entrypoint tini -s -- node \/app\/docker-entrypoint\.mjs node \/app\/openclaw\.mjs /);
+  assert.match(startCommand, /^\/usr\/local\/bin\/openclaw-railway-entrypoint \/usr\/bin\/tini -s -- \/usr\/local\/bin\/node \/app\/docker-entrypoint\.mjs \/usr\/local\/bin\/node \/app\/openclaw\.mjs /);
   assert.deepEqual(
     [...startCommand.matchAll(/--select-bundled-plugin ([a-z-]+)/g)].map((match) => match[1]),
     ["acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"],

@@ -263,7 +263,7 @@ expect_refusal "refuses a config it can't parse instead of skipping its checks" 
   -v "$run_id-bad-state:/data" -e OPENCLAW_GATEWAY_TOKEN="$token"
 # node owns /data and could swap a state directory for a link to a system one.
 docker run --rm -v "$run_id-link-state:/data" --entrypoint ln "$image" -s /usr/local/bin /data/home
-expect_refusal "refuses a state directory replaced with a symbolic link" "/data/home is a symbolic link" \
+expect_refusal "refuses a state directory replaced with a symbolic link" "/data/home contains a symbolic link" \
   -v "$run_id-link-state:/data" -e OPENCLAW_GATEWAY_TOKEN="$token"
 relay_without_opt_in="$(docker run --rm -e OPENCLAW_RAILWAY_TEST_WITHOUT_TAILSCALE=1 -e OPENCLAW_GATEWAY_PORT=18789 --user node --entrypoint sh "$image" -c '
   node /usr/local/lib/openclaw-railway/sidecar.mjs & sleep 2

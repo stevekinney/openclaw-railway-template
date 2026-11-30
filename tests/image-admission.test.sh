@@ -10,7 +10,7 @@ start_gateway() {
   docker run -d --name "$gateway" --network "$network" -v "${gateway_volume:-$run_id-state}:/data" \
     -e OPENCLAW_GATEWAY_TOKEN="$token" -e OPENCLAW_RAILWAY_TEST_WITHOUT_TAILSCALE=1 -e OPENCLAW_DEBUG=1 \
     -e OPENCLAW_RAILWAY_WEBHOOKS=on -e OPENCLAW_HOOKS_TOKEN="$hooks_token" \
-    "$image" node openclaw.mjs \
+    "$image" /usr/local/bin/node openclaw.mjs \
       --select-bundled-plugin acpx --select-bundled-plugin slack \
       --select-bundled-plugin lobster --select-bundled-plugin firecrawl \
       --select-bundled-plugin exa --select-bundled-plugin typesafe \
@@ -24,7 +24,7 @@ run_image_admission_checks() {
       const assert = require("node:assert/strict");
       const command = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
       const selected = ["acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"];
-      assert.deepEqual(command, ["node", "openclaw.mjs", ...selected.flatMap((id) => ["--select-bundled-plugin", id]), "gateway", "--bind", "loopback", "--tailscale", "serve", "--auth", "token"]);
+      assert.deepEqual(command, ["/usr/local/bin/node", "openclaw.mjs", ...selected.flatMap((id) => ["--select-bundled-plugin", id]), "gateway", "--bind", "loopback", "--tailscale", "serve", "--auth", "token"]);
     '\'''
   pinned_version="$(sed -n 's|^FROM ghcr.io/openclaw/openclaw:\([^@]*\)@sha256:.*|\1|p' Dockerfile)"
   installed_version="$(docker run --rm --entrypoint node "$image" /app/openclaw.mjs --version | sed -n 's/^OpenClaw \([^ ]*\).*/\1/p')"
