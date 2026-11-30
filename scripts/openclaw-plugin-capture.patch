@@ -1,5 +1,5 @@
 diff --git a/docker-entrypoint.mjs b/docker-entrypoint.mjs
-index 741db63..4505de5 100644
+index 741db63..e2feb30 100644
 --- a/docker-entrypoint.mjs
 +++ b/docker-entrypoint.mjs
 @@ -1,11 +1,14 @@
@@ -20,7 +20,7 @@ index 741db63..4505de5 100644
    GATEWAY_RUN_BOOLEAN_FLAGS,
    GATEWAY_RUN_VALUE_FLAGS,
 @@ -14,6 +17,50 @@ import {
-
+ 
  const root = path.dirname(fileURLToPath(import.meta.url));
  const command = process.argv.slice(2);
 +const bundledPluginIdPattern = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u;
@@ -67,7 +67,7 @@ index 741db63..4505de5 100644
 +  }
 +  return { cleaned, selectors };
 +}
-
+ 
  function executable(name) {
    const candidates = name.includes(path.sep)
 @@ -36,11 +83,12 @@ function gatewayInvocation(program) {
@@ -268,7 +268,7 @@ index 741db63..4505de5 100644
 +    fs.rmSync(temporary, { force: true });
 +  }
  }
-
+ 
  // Doctor owns this marker: it skips its full pre-repair capture while the marker
 @@ -91,8 +304,19 @@ async function activate() {
      process.exitCode = 127;
@@ -290,30 +290,10 @@ index 741db63..4505de5 100644
      let interrupted;
      let child;
      const listeners = new Map();
-@@ -105,36 +329,64 @@ async function activate() {
+@@ -105,36 +329,76 @@ async function activate() {
        process.on(signal, listener);
        listeners.set(signal, listener);
      }
--    const env = {
--      ...process.env,
--      [ACTIVATION_MARKER_ENV]: activationMarker(invocation.rootOptions),
--    };
--    try {
--      child = spawn(
--        process.execPath,
--        [
--          path.join(root, "openclaw.mjs"),
--          ...invocation.rootOptions,
--          "doctor",
--          "--fix",
--          "--non-interactive",
--        ],
--        { stdio: "inherit", env },
--      );
--      /** @type {Error | undefined} */
--      let failure;
--      child.on("error", (error) => {
--        failure = error;
 +    const runChild = (args, env) =>
 +      new Promise((resolve, reject) => {
 +        if (interrupted) {
@@ -337,23 +317,57 @@ index 741db63..4505de5 100644
 +            resolve({ code, signal });
 +          }
 +        });
-       });
++      });
++    const failed = (outcome) => {
++      const signal = interrupted ?? outcome.signal;
++      if (signal || outcome.code !== 0) {
++        process.exitCode = signal ? 128 + os.constants.signals[signal] : (outcome.code ?? 1);
++        return true;
++      }
++      return false;
++    };
+     const env = {
+       ...process.env,
+       [ACTIVATION_MARKER_ENV]: activationMarker(invocation.rootOptions),
+     };
++    const doctor = [...invocation.rootOptions, "doctor", "--fix", "--non-interactive"];
+     try {
+-      child = spawn(
+-        process.execPath,
+-        [
+-          path.join(root, "openclaw.mjs"),
+-          ...invocation.rootOptions,
+-          "doctor",
+-          "--fix",
+-          "--non-interactive",
+-        ],
+-        { stdio: "inherit", env },
+-      );
+-      /** @type {Error | undefined} */
+-      let failure;
+-      child.on("error", (error) => {
+-        failure = error;
+-      });
 -      const outcome = await new Promise((resolve) => {
 -        child.once("close", (code, signal) => resolve({ code, signal }));
 -      });
 -      if (failure) {
 -        throw failure;
--      }
-+    const failed = (outcome) => {
-       const signal = interrupted ?? outcome.signal;
-       if (signal || outcome.code !== 0) {
-         process.exitCode = signal ? 128 + os.constants.signals[signal] : (outcome.code ?? 1);
-+        return true;
-+      }
-+      return false;
-+    };
-+    try {
 +      if (invocation.selectedPlugins.length) {
++        // Plugin installation refuses a config that needs migration, such as keys a
++        // newer release retired. Doctor repairs that config first, so an existing
++        // volume can activate; a valid config keeps the install-then-Doctor order.
++        const validated = await runChild(
++          [...invocation.rootOptions, "config", "validate"],
++          process.env,
++        );
++        if (interrupted || validated.signal) {
++          failed(validated);
++          return;
++        }
++        if (validated.code !== 0 && failed(await runChild(doctor, env))) {
++          return;
++        }
 +        // One supervised installer run commits each source in order; failure stops activation.
 +        const installed = await runChild(
 +          [
@@ -368,20 +382,16 @@ index 741db63..4505de5 100644
 +        if (failed(installed)) {
 +          return;
 +        }
-+      }
-+      const env = {
-+        ...process.env,
-+        [ACTIVATION_MARKER_ENV]: activationMarker(invocation.rootOptions),
-+      };
-+      const repaired = await runChild(
-+        [...invocation.rootOptions, "doctor", "--fix", "--non-interactive"],
-+        env,
-+      );
+       }
+-      const signal = interrupted ?? outcome.signal;
+-      if (signal || outcome.code !== 0) {
+-        process.exitCode = signal ? 128 + os.constants.signals[signal] : (outcome.code ?? 1);
++      const repaired = await runChild(doctor, env);
 +      if (failed(repaired)) {
          return;
        }
      } finally {
-@@ -142,9 +394,14 @@ async function activate() {
+@@ -142,9 +406,14 @@ async function activate() {
          process.off(signal, listener);
        }
      }
@@ -395,7 +405,7 @@ index 741db63..4505de5 100644
 -  process.execve(program, command, process.env);
 +  process.execve(program, invocation?.command ?? command, process.env);
  }
-
+ 
  try {
 diff --git a/extensions/codex/doctor-contract-api.cold.test.ts b/extensions/codex/doctor-contract-api.cold.test.ts
 index d4bff2c..b3271d9 100644
@@ -3816,10 +3826,10 @@ index 3c00625..aa0d489 100644
            }
            const now = performance.now();
 diff --git a/test/docker-entrypoint.test.ts b/test/docker-entrypoint.test.ts
-index 0ce0d97..490cb6f 100644
+index 0ce0d97..abb84a1 100644
 --- a/test/docker-entrypoint.test.ts
 +++ b/test/docker-entrypoint.test.ts
-@@ -13,12 +13,24 @@ function fixture(command: CommandFixture) {
+@@ -13,12 +13,28 @@ function fixture(command: CommandFixture) {
      fs.copyFileSync(path.resolve(file), path.join(root, file));
    }
    fs.mkdirSync(path.join(root, "dist"));
@@ -3840,13 +3850,17 @@ index 0ce0d97..490cb6f 100644
  fs.appendFileSync(process.env.RECORD, JSON.stringify({args, pid:process.pid, parentPid:process.ppid, marker:process.env.OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER})+'\n');
 -if (args.includes('doctor')) {
 -  if (process.env.INTERRUPT_DOCTOR) {
++if (args.includes('config') && args.includes('validate')) {
++  if (process.env.INTERRUPT_VALIDATE) process.kill(process.ppid, process.env.INTERRUPT_VALIDATE);
++  process.exit(Number(process.env.VALIDATE_EXIT || 0));
++}
 +const interrupt = args.includes('doctor') ? process.env.INTERRUPT_DOCTOR : process.env.INTERRUPT_INSTALL;
 +if (args.includes('doctor') || args.includes('install')) {
 +  if (interrupt) {
      for (const signal of ['SIGTERM', 'SIGINT']) {
        process.on(signal, () => setImmediate(() => {
          fs.appendFileSync(process.env.RECORD, JSON.stringify({stopped:true, signal})+'\n');
-@@ -26,13 +38,13 @@ if (args.includes('doctor')) {
+@@ -26,13 +42,13 @@ if (args.includes('doctor')) {
        }));
      }
      setInterval(() => {}, 1000);
@@ -3863,14 +3877,14 @@ index 0ce0d97..490cb6f 100644
    const record = path.join(root, "calls.jsonl");
    const runCommand = (argv: string[], env: Record<string, string> = {}) =>
      command.run(process.execPath, [path.join(root, "docker-entrypoint.mjs"), ...argv], {
-@@ -57,10 +69,317 @@ if (args.includes('doctor')) {
+@@ -57,10 +73,381 @@ if (args.includes('doctor')) {
      runCommand,
      run: (args: string[], env: Record<string, string> = {}) =>
        runCommand([process.execPath, ...args], env),
 +    bundle,
    };
  }
-
+ 
  describe.skipIf(process.platform === "win32")("Docker image activation", () => {
 +  it.for(["buildId", "railwayPatchDigest"])(
 +    "repairs a changed %s once and admits routine boots through the original Gateway",
@@ -3987,6 +4001,7 @@ index 0ce0d97..490cb6f 100644
 +    ]);
 +    expect(result.status, result.stderr).toBe(0);
 +    expect(f.read().map((row) => row.args)).toEqual([
++      ["config", "validate"],
 +      ["plugins", "install", "alpha", "beta", "--no-enable"],
 +      ["doctor", "--fix", "--non-interactive"],
 +      ["gateway"],
@@ -4007,6 +4022,7 @@ index 0ce0d97..490cb6f 100644
 +      ]);
 +      expect(result.status, result.stderr).toBe(0);
 +      expect(f.read().map((row) => row.args)).toEqual([
++        ["--profile", profile, "config", "validate"],
 +        ["--profile", profile, "plugins", "install", "alpha", "--no-enable"],
 +        ["--profile", profile, "doctor", "--fix", "--non-interactive"],
 +        ["--profile", profile, "gateway"],
@@ -4034,6 +4050,7 @@ index 0ce0d97..490cb6f 100644
 +    expect(f.read().map((row) => row.args)).toEqual([
 +      ["doctor", "--fix", "--non-interactive"],
 +      ["gateway"],
++      ["config", "validate"],
 +      ["plugins", "install", "alpha", "--no-enable"],
 +      ["doctor", "--fix", "--non-interactive"],
 +      ["gateway"],
@@ -4049,9 +4066,10 @@ index 0ce0d97..490cb6f 100644
 +      expect(
 +        f
 +          .read()
-+          .slice(-3)
++          .slice(-4)
 +          .map((row) => row.args),
 +      ).toEqual([
++        ["config", "validate"],
 +        ["plugins", "install", ...selection, "--no-enable"],
 +        ["doctor", "--fix", "--non-interactive"],
 +        ["gateway"],
@@ -4119,7 +4137,62 @@ index 0ce0d97..490cb6f 100644
 +        .read()
 +        .slice(2)
 +        .map((row) => row.args),
-+    ).toEqual([["plugins", "install", "alpha", "--no-enable"]]);
++    ).toEqual([
++      ["config", "validate"],
++      ["plugins", "install", "alpha", "--no-enable"],
++    ]);
++  });
++
++  it("repairs a config that fails validation before installing selected plugins", async ({
++    command,
++  }) => {
++    const f = fixture(command);
++    const receipt = path.join(f.root, "activation.json");
++    const result = await f.run(["openclaw.mjs", "--select-bundled-plugin", "alpha", "gateway"], {
++      OPENCLAW_DOCKER_ACTIVATION_RECEIPT: receipt,
++      VALIDATE_EXIT: "1",
++    });
++    expect(result.status, result.stderr).toBe(0);
++    const rows = f.read();
++    expect(rows.map((row) => row.args)).toEqual([
++      ["config", "validate"],
++      ["doctor", "--fix", "--non-interactive"],
++      ["plugins", "install", "alpha", "--no-enable"],
++      ["doctor", "--fix", "--non-interactive"],
++      ["gateway"],
++    ]);
++    // Both Doctor runs belong to this activation; validation and install never see the marker.
++    expect(rows.map((row) => row.marker === undefined)).toEqual([true, false, true, false, true]);
++    expect(rows[3].marker).toBe(rows[1].marker);
++    expect(fs.existsSync(receipt)).toBe(true);
++  });
++
++  it("stops before installing when the repairing Doctor fails", async ({ command }) => {
++    const f = fixture(command);
++    const receipt = path.join(f.root, "activation.json");
++    const result = await f.run(["openclaw.mjs", "--select-bundled-plugin", "alpha", "gateway"], {
++      OPENCLAW_DOCKER_ACTIVATION_RECEIPT: receipt,
++      VALIDATE_EXIT: "1",
++      DOCTOR_EXIT: "3",
++    });
++    expect(result.status).toBe(3);
++    expect(f.read().map((row) => row.args)).toEqual([
++      ["config", "validate"],
++      ["doctor", "--fix", "--non-interactive"],
++    ]);
++    expect(fs.existsSync(receipt)).toBe(false);
++  });
++
++  it("stops activation when interrupted during config validation", async ({ command }) => {
++    const f = fixture(command);
++    const receipt = path.join(f.root, "activation.json");
++    const result = await f.run(["openclaw.mjs", "--select-bundled-plugin", "alpha", "gateway"], {
++      OPENCLAW_DOCKER_ACTIVATION_RECEIPT: receipt,
++      INTERRUPT_VALIDATE: "SIGTERM",
++    });
++    expect(result.status).toBe(143);
++    expect(f.read().map((row) => row.args)).toEqual([["config", "validate"]]);
++    expect(fs.existsSync(receipt)).toBe(false);
 +  });
 +
 +  it.for(["manifest", "symlink", "root override"])(
@@ -4169,6 +4242,11 @@ index 0ce0d97..490cb6f 100644
 +    expect(result.status).toBe(143);
 +    expect(f.read()).toEqual([
 +      {
++        args: ["config", "validate"],
++        pid: expect.any(Number),
++        parentPid: expect.any(Number),
++      },
++      {
 +        args: ["plugins", "install", "alpha", "beta", "--no-enable"],
 +        pid: expect.any(Number),
 +        parentPid: expect.any(Number),
@@ -4181,7 +4259,7 @@ index 0ce0d97..490cb6f 100644
    it.for([
      { args: ["openclaw.mjs", "gateway"], rootOptions: [] },
      { args: ["openclaw", "gateway"], rootOptions: [], installed: true },
-@@ -73,6 +392,7 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
+@@ -73,6 +460,7 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
      { args: ["openclaw.mjs", "--dev", "gateway"], rootOptions: ["--dev"] },
      { args: ["openclaw.mjs", "gateway", "--dev"], rootOptions: [] },
      { args: ["openclaw.mjs", "gateway", "--token", "--reset"], rootOptions: [] },
@@ -4189,7 +4267,7 @@ index 0ce0d97..490cb6f 100644
    ])("execs after Doctor: $args", async ({ args, rootOptions, installed }, { command }) => {
      const f = fixture(command);
      if (installed) {
-@@ -168,4 +488,33 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
+@@ -168,4 +556,34 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
        undefined,
      ]);
    });
@@ -4205,16 +4283,17 @@ index 0ce0d97..490cb6f 100644
 +    expect((await f.run(selected, environment)).status).toBe(0);
 +    const rows = f.read();
 +    expect(rows.map((row) => row.args)).toEqual([
++      ["config", "validate"],
 +      ["plugins", "install", "alpha", "--no-enable"],
 +      ["doctor", "--fix", "--non-interactive"],
 +      ["gateway"],
 +      ["gateway"],
 +    ]);
-+    // The installer and Gateway never receive the adapter-scoped marker; Doctor does.
-+    expect(rows.map((row) => row.marker === undefined)).toEqual([true, false, true, true]);
-+    expect(path.dirname(rows[1].marker)).toBe(f.root);
++    // Validation, the installer, and Gateway never receive the adapter-scoped marker; Doctor does.
++    expect(rows.map((row) => row.marker === undefined)).toEqual([true, true, false, true, true]);
++    expect(path.dirname(rows[2].marker)).toBe(f.root);
 +    // The adapter neither creates the marker nor stores it in the receipt.
-+    expect(fs.existsSync(rows[1].marker)).toBe(false);
++    expect(fs.existsSync(rows[2].marker)).toBe(false);
 +    const stat = fs.statSync(receipt);
 +    expect(stat.mode & 0o777).toBe(0o600);
 +    expect(Object.keys(JSON.parse(fs.readFileSync(receipt, "utf8"))).toSorted()).toEqual([
