@@ -61,7 +61,7 @@ test("installs builder dependencies after patching the source and before compili
   const routingPatch = dockerfile.indexOf("git apply /tmp/openclaw-slack-routing.patch");
   const install = dockerfile.indexOf("pnpm install --frozen-lockfile");
   const dependencyCheck = dockerfile.indexOf("check-slack-routing.ts dependencies /app");
-  const tests = dockerfile.indexOf("RUN pnpm test");
+  const tests = dockerfile.indexOf("FROM openclaw-source AS openclaw-source-tests");
   assert(sourcePatch >= 0 && routingPatch >= 0 && install >= 0 && dependencyCheck >= 0 && tests >= 0);
   assert(install > sourcePatch && install > routingPatch, "The builder must install the patched lockfile.");
   assert(dependencyCheck > install && dependencyCheck < tests, "The builder must verify installed dependencies before compiling the image.");
@@ -192,7 +192,6 @@ test("pins an immutable patch and retains the upgrade gates", () => {
   assert.match(dockerfile, /git apply --check \/tmp\/openclaw-slack-routing\.patch/);
   assert.match(dockerfile, /COPY --from=openclaw-build --chmod=0644 \/tmp\/openclaw-slack-routing\.patch/);
   assert.match(dockerfile, /check-slack-routing\.ts identity \/app \/tmp\/release-build-info\.json/);
-  assert.match(dockerfile, /hooks\.resolve-inbound-route\.test\.ts/);
   assert.match(dockerfile, /vitest\.extension-slack\.config\.ts/);
   assert.match(dockerfile, /new Set\(\[\.\.\.require\("node:fs"\)\.readdirSync\("\/tmp\/release-extensions"\)\.filter\(\(id\) => id !== "node_modules" && require\("node:fs"\)\.existsSync\("\/tmp\/release-extensions\/" \+ id \+ "\/package\.json"\)\), "codex", "acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"\]\)/);
   assert.match(dockerfile, /generateNpmPackageLock\(directory, \{ installStrategy: "shallow" \}\)/);
@@ -267,9 +266,12 @@ test("keeps source regression artifacts outside the production build ancestry", 
   assert.equal(parents.get("openclaw-build"), "openclaw-source");
   assert.equal(parents.get("openclaw-production"), "openclaw-build");
   const tests = dockerfile.slice(dockerfile.indexOf("FROM openclaw-source AS openclaw-source-tests"), dockerfile.indexOf("FROM openclaw-source AS openclaw-build"));
-  assert.match(tests, /RUN pnpm test/);
-  assert.match(tests, /doctor-contract-registry\.custody\.test\.ts/);
-  assert.match(tests, /vitest\.extension-slack\.config\.ts/);
+  // The stage runs the test files both patches add or change, read from the
+  // patches, so neither patch can land without its own tests running.
+  assert.match(tests, /\/tmp\/openclaw-plugin-capture\.patch \/tmp\/openclaw-slack-routing\.patch/);
+  assert.match(tests, /pnpm test \$core_tests/);
+  assert.match(tests, /vitest\.extension-slack\.config\.ts \$slack_tests/);
+  assert.match(tests, /missing patched test/);
 });
 
 test("requires source regressions before image verification and stops if they fail", () => {

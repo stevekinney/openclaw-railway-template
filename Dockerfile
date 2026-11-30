@@ -40,11 +40,21 @@ RUN git apply --check /tmp/openclaw-plugin-capture.patch \
  && pnpm install --frozen-lockfile \
  && node /tmp/check-slack-routing.ts dependencies /app
 FROM openclaw-source AS openclaw-source-tests
-RUN pnpm test src/commands/doctor-config-flow*.test.ts src/flows/doctor-health-contributions.test.ts src/flows/doctor-health-contributions.auth-import-order.test.ts src/flows/doctor-health-contributions.availability.test.ts src/flows/doctor-health-contributions.legacy-state.test.ts src/agents/prepared-model-runtime.copilot.integration.test.ts src/agents/prepared-model-runtime.startup-registry.test.ts src/agents/prepared-model-runtime.plugin-context.test.ts src/agents/prepared-model-runtime.registry-borrow.test.ts src/plugins/loader.gateway-borrow.test.ts src/plugins/loader.async-preparation.test.ts src/gateway/server-plugins.test.ts src/gateway/server-startup-plugins.test.ts src/gateway/server-plugin-reload-recovery.test.ts src/cli/plugins-cli.install-multiple.test.ts src/cli/plugins-cli.install.test.ts src/cli/plugins-cli.lazy.test.ts --maxWorkers=1 \
- && pnpm test src/infra/npm-install-env.test.ts src/infra/sqlite-snapshot-prefetch.test.ts src/infra/sqlite-snapshot-cow.test.ts src/infra/sqlite-snapshot.file-id.test.ts src/infra/sqlite-snapshot.transfer.test.ts src/infra/update-database-restore.test.ts src/snapshot/git-backup-codec.test.ts src/snapshot/local-repository.test.ts src/infra/update-database-generations.test.ts src/infra/update-database-backup.test.ts src/infra/update-recovery-doctor-retention.test.ts packages/worker-runtime/src/worker-task-server.test.ts src/plugins/plugin-generation-worker-codec.test.ts src/plugins/plugin-generation-worker.test.ts src/plugins/plugin-generation-worker.notifications.test.ts src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts src/plugins/loader.native-module-loader.test.ts src/plugins/path-safety.test.ts src/plugins/prune-docker-plugin-dist.test.ts src/plugins/doctor-contract-registry.custody.test.ts src/state/openclaw-state-db-publication-authority.test.ts src/plugins/plugin-generation-artifact.hashing.test.ts src/plugins/plugin-generation-artifact.admission.test.ts src/plugins/plugin-native-admission-module-graph.test.ts src/plugins/plugin-generation-artifact.native-reference.test.ts src/plugins/plugin-source-capture-directory.test.ts src/plugins/plugin-source-capture-recovery.test.ts src/plugins/plugin-generation-artifact.streaming.test.ts src/plugins/plugin-source-file.copy.test.ts test/docker-entrypoint.test.ts src/state/openclaw-state-db-readonly.snapshot-admission.test.ts src/state/openclaw-state-db-readonly.signal-custody.test.ts --maxWorkers=1 \
- && pnpm test extensions/codex/doctor-contract-api.test.ts extensions/codex/doctor-contract-api.cold.test.ts extensions/codex/worker-entry-contract.test.ts extensions/codex/session-history-worker-runtime.test.ts --maxWorkers=1 \
- && node scripts/run-vitest.mjs src/plugins/hooks.resolve-inbound-route.test.ts src/channels/session.test.ts src/infra/outbound/session-context.test.ts src/infra/system-events.test.ts --maxWorkers=1 \
- && node scripts/run-vitest.mjs --config test/vitest/vitest.extension-slack.config.ts --maxWorkers=1
+# Upstream CI already runs OpenClaw's own suites for each release. This stage
+# runs only the test files the two patches add or change, read from the patches
+# themselves so the list follows them. Slack's tests need their own config.
+# The test lists are split into words on purpose.
+# hadolint ignore=SC2086
+RUN set -eu; \
+    sed -n 's|^+++ b/\(.*\.test\.ts\)$|\1|p' /tmp/openclaw-plugin-capture.patch /tmp/openclaw-slack-routing.patch > /tmp/patched-tests; \
+    sort -u -o /tmp/patched-tests /tmp/patched-tests; \
+    grep -v '^extensions/slack/' /tmp/patched-tests > /tmp/core-tests; \
+    grep '^extensions/slack/' /tmp/patched-tests > /tmp/slack-tests; \
+    while read -r file; do [ -f "$file" ] || { echo "missing patched test $file" >&2; exit 1; }; done < /tmp/patched-tests; \
+    core_tests="$(cat /tmp/core-tests)"; \
+    slack_tests="$(cat /tmp/slack-tests)"; \
+    pnpm test $core_tests --maxWorkers=1; \
+    node scripts/run-vitest.mjs --config test/vitest/vitest.extension-slack.config.ts $slack_tests --maxWorkers=1
 FROM openclaw-source AS openclaw-build
 COPY --from=openclaw-release /app/dist/extensions/ /tmp/release-extensions/
 RUN set -eu; \
