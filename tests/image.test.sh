@@ -242,7 +242,8 @@ log "activation migrates a pre-2026.11 config"
 docker run --rm -v "$run_id-legacy-state:/data" --entrypoint sh "$image" -c '
   mkdir -p /data/.openclaw && node -e "
     const config = JSON.parse(require(\"node:fs\").readFileSync(\"/etc/openclaw-railway/openclaw.seed.json\", \"utf8\"));
-    config.agents.defaults.heartbeat = { every: \"30m\", target: \"last\", directPolicy: \"allow\" };
+    config.agents ??= {};
+    config.agents.defaults = { ...config.agents.defaults, heartbeat: { every: \"30m\", target: \"last\", directPolicy: \"allow\" } };
     config.agents.entries = { ...config.agents.entries, main: { ...config.agents.entries?.main, heartbeat: { every: \"1h\" } } };
     config.skills = { ...config.skills, workshop: { enabled: true } };
     require(\"node:fs\").writeFileSync(\"/data/.openclaw/openclaw.json\", JSON.stringify(config));"' >/dev/null
