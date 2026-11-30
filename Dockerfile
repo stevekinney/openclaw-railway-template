@@ -94,6 +94,13 @@ RUN set -eu; \
 # See documentation/UPGRADING.md before changing the release pin.
 FROM openclaw-release
 COPY --from=runtime-node /usr/local/bin/node /usr/local/bin/node
+# Node 26 links libatomic, which the release image doesn't ship; only the
+# binary is copied in, so install its one missing shared library.
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && rm -rf /var/lib/apt/lists/* \
+ && node --version
 
 # Replace generated artifacts instead of overlaying obsolete release bundles.
 RUN rm -rf /app/dist /app/node_modules /app/packages /app/extensions
