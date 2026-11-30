@@ -25,7 +25,7 @@ probe-only health relay in `scripts/sidecar.mjs`, and one audit warning
 
 ## Local tests
 
-- `sh tests/image.test.sh`: core tier, **104 checks** in a full run, no tailnet
+- `sh tests/image.test.sh`: core tier, **130 checks** in a full run, no tailnet
   needed. It covers the relay's 404 matrix and the Gateway port being
   unreachable from the network, loopback authentication and proxy attribution,
   the webhook routes (token in header or path, refusals, 413, per-caller
@@ -34,7 +34,7 @@ probe-only health relay in `scripts/sidecar.mjs`, and one audit warning
   a display name with no letters or digits), the default machine name,
   the `tailscaled` watchdog, persistence, ownership repair, root never running
   code from the volume, and crash handling (including the wait for a killed
-  Gateway's state locks). All 104 passed in CI on 2026-10-14 (OpenClaw 2026.10.3).
+  Gateway's state locks), plus image admission, startup security, and activation of a volume with pre-2026.11 config. All 130 passed in CI on 2026-11-30 (OpenClaw 2026.11.11, run 46359579100), with the source regression stage reused from an earlier pass of the same inputs.
 - The same script's **live tier** runs when `TAILSCALE_TEST_AUTHKEY` is set (a
   reusable, ephemeral key): real login, Serve URL, QR address, key hygiene,
   restart reuse, watchdog, the machine name derived from the display name
@@ -43,9 +43,10 @@ probe-only health relay in `scripts/sidecar.mjs`, and one audit warning
   and the restart after a logout: 22 checks. The 18 older ones passed together on
   2026-10-13 (OpenClaw 2026.9.8); the 4 added since were verified on 2026-10-14. CI passes the key from an optional repository
   secret.
-- `npm run test:railway-config` (8 tests), `npm run test:scripts` (13 tests of
-  the machine-name rule, 12 of the webhook relay), `npm run typecheck`, ShellCheck,
-  Hadolint, and actionlint.
+- `npm run test:railway-config` (15 tests), `npm run test:scripts` (87 tests:
+  the machine-name rule, the webhook relay and its security, entrypoint
+  ownership, the sidecar, Slack routing, runtime workers, and the source
+  regression key), `npm run typecheck`, ShellCheck, Hadolint, and actionlint.
 
 Remote-peer device-pairing tests were removed with the layout change: there is
 no remote-reachable listener to test from. Node pairing over Serve is a live
