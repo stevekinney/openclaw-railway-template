@@ -134,8 +134,15 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   log "source regressions"
   # Cross-device capture tests use /dev/shm as a second filesystem, and OpenClaw
   # refuses plugin captures with less than 512 MiB free; Docker's default is 64 MiB.
-  docker build --progress=plain --shm-size=1g --target openclaw-source-tests .
-  pass "the source regressions pass"
+  # CI passes the key of an earlier passing run (tests/source-regression-key.sh).
+  # It is trusted only if it still matches this tree's inputs to the stage.
+  source_key="source-regressions-$(sh tests/source-regression-key.sh)"
+  if [ -n "${SOURCE_REGRESSIONS_PASSED_KEY:-}" ] && [ "$SOURCE_REGRESSIONS_PASSED_KEY" = "$source_key" ]; then
+    pass "the source regressions passed in an earlier run for these exact inputs ($source_key)"
+  else
+    docker build --progress=plain --shm-size=1g --target openclaw-source-tests .
+    pass "the source regressions pass ($source_key)"
+  fi
   log "build"
   docker build --progress=plain -t "$image" .
   pass "the image builds"
