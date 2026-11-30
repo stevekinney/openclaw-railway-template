@@ -98,6 +98,8 @@ also logs a node in to your tailnet and checks Tailscale Serve end to end;
 Dependabot pull requests don't receive secrets, so they run the core tier only.
 Don't merge on red.
 
+The `openclaw-source-tests` stage takes most of that job, so CI runs it only when its inputs change. `tests/source-regression-key.sh` hashes the Dockerfile through the end of that stage (every base image digest, the source commit and archive checksum, the Slack routing patch checksum), the local files it copies in (the capture patch and `scripts/check-slack-routing.ts`), and the `docker build` command that runs it. A passing run records that key in the Actions cache; a later run with the same key skips the stage and says so in its log. A pin bump, a docs change, or a change to the runtime stages reuses the earlier pass; changing the patch, the source pin, a source-stage base image, or the test list reruns it. Running `tests/image.test.sh` locally always runs the stage.
+
 To test an upgrade against a copy of real state, restore an OpenClaw backup
 archive (step 5) into a local Docker volume and start the new image on it.
 
