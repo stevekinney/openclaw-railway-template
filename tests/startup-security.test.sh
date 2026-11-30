@@ -11,7 +11,7 @@ set -eu
 /usr/bin/install -d -o node -g node /data /data/home /data/home/.local/bin /data/linuxbrew
 /usr/bin/setpriv --reuid=node --regid=node --init-groups -- /bin/sh -s <<'ATTACKER'
 for command in node id; do
-  cat > "$HOME/.local/bin/$command" <<'WRAPPER'
+  cat > "/data/home/.local/bin/$command" <<'WRAPPER'
 #!/bin/sh
 if [ "$(/usr/bin/id -u)" = 0 ]; then
   /usr/bin/touch /data/root-command-executed
@@ -21,7 +21,7 @@ case "$0" in
   */id) exec /usr/bin/id "$@" ;;
 esac
 WRAPPER
-  chmod 755 "$HOME/.local/bin/$command"
+  chmod 755 "/data/home/.local/bin/$command"
 done
 ATTACKER
 /usr/local/bin/openclaw-railway-entrypoint /bin/sh -c '

@@ -62,6 +62,7 @@ touch "$OWNERSHIP_TEST_DIRECTORY/finished-$job"
     const ownership = `set -eu
 fail() { exit 64; }
 state_directory="$OPENCLAW_HOME/.openclaw"
+node_home="$HOME"
 ${source.slice(start, end)}
 node -e ownership-complete
 `;

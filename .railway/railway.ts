@@ -4,7 +4,7 @@
 // `railway config apply`; deploys never read it. See documentation/DEPLOYMENT.md.
 //
 // Secrets never appear here. Variables marked preserve() keep whatever value
-// is already set in Railway, so set them with `railway variables` (or the
+// is already set in Railway, so set them with `railway variable set` (or the
 // dashboard) and list every variable you add to a service in this file.
 import { defineRailway, github, preserve, project, service, volume } from "railway/iac";
 
@@ -26,14 +26,17 @@ if (!Number.isSafeInteger(volumeSizeMB) || volumeSizeMB < 5000) {
   throw new Error("OPENCLAW_RAILWAY_VOLUME_SIZE_MB must be an integer of at least 5000.");
 }
 const bundledPlugins = ["acpx", "slack", "lobster", "firecrawl", "exa", "typesafe"];
+// Absolute paths, like the image's ENTRYPOINT and CMD: after the entrypoint
+// drops to node, a bare name would be looked up on node's PATH, which includes
+// tools the agent can install on the volume.
 const startCommand = [
-  "openclaw-railway-entrypoint",
-  "tini",
+  "/usr/local/bin/openclaw-railway-entrypoint",
+  "/usr/bin/tini",
   "-s",
   "--",
-  "node",
+  "/usr/local/bin/node",
   "/app/docker-entrypoint.mjs",
-  "node",
+  "/usr/local/bin/node",
   "/app/openclaw.mjs",
   ...bundledPlugins.flatMap((plugin) => ["--select-bundled-plugin", plugin]),
   "gateway",
