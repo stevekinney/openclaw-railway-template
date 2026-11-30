@@ -96,11 +96,16 @@ FROM openclaw-release
 COPY --from=runtime-node /usr/local/bin/node /usr/local/bin/node
 # Node 26 links libatomic, which the release image doesn't ship; only the
 # binary is copied in, so install its one missing shared library.
+# The release image runs as node here; install as root, then switch back.
+# hadolint ignore=DL3002,DL3066
+USER root
 # hadolint ignore=DL3008
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && node --version
+# hadolint ignore=DL3066
+USER node
 
 # Replace generated artifacts instead of overlaying obsolete release bundles.
 RUN rm -rf /app/dist /app/node_modules /app/packages /app/extensions
