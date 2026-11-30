@@ -7,7 +7,7 @@
 # The Gateway without Tailscale: loopback-only, reachable only from inside.
 start_gateway() {
   : "${gateway:?}" "${network:?}" "${run_id:?}" "${token:?}" "${hooks_token:?}"
-  docker run -d --name "$gateway" --network "$network" -v "$run_id-state:/data" \
+  docker run -d --name "$gateway" --network "$network" -v "${gateway_volume:-$run_id-state}:/data" \
     -e OPENCLAW_GATEWAY_TOKEN="$token" -e OPENCLAW_RAILWAY_TEST_WITHOUT_TAILSCALE=1 -e OPENCLAW_DEBUG=1 \
     -e OPENCLAW_RAILWAY_WEBHOOKS=on -e OPENCLAW_HOOKS_TOKEN="$hooks_token" \
     "$image" node openclaw.mjs \
