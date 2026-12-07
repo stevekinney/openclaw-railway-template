@@ -615,6 +615,10 @@ index 284f1b20c..e7b2b0fa2 100644
 +  };
 +}
 +
++function nextTurn() {
++  return new Promise<void>((resolve) => setImmediate(resolve));
++}
++
 +async function settleTurns() {
 +  for (let index = 0; index < 4; index += 1) {
 +    await nextTurn();
