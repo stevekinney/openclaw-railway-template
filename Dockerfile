@@ -8,7 +8,7 @@ FROM tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff2
 
 # The release supplies the base image and existing plugin selection. Its
 # dist/extensions also holds shared node_modules; only package directories are plugins.
-FROM ghcr.io/openclaw/openclaw:2026.12.2@sha256:f9b7242693175e4f78ebc2e2a8d531ab774b8e1ec8acdd0859c4c9b166ff90f4 AS openclaw-release
+FROM ghcr.io/openclaw/openclaw:2026.12.3@sha256:616206e47b0fece695b883035b9720ac990a33e17d8df9f9aa9d0fbeaf82b45c AS openclaw-release
 
 # Rebuild the pinned release with the reviewed cold-capture engine fix. Keep the
 # patch tied to this source revision; an upstream upgrade must revalidate it.
@@ -17,11 +17,11 @@ FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f1456
 # the build installs a pinned release of it.
 FROM node:26.13.1-trixie@sha256:f8e5d4bb28fa55c74f1345166a082a10b7c68f22304350c1ce0d18358ae94996 AS openclaw-source
 WORKDIR /app
-ENV GIT_COMMIT=8c9b2cb02e839b61a73c9ed0c605fb02f49f51c7 \
+ENV GIT_COMMIT=c690870c055d6fa0c7b421b5e95ed207b2f79704 \
     OPENCLAW_RUN_NODE_SKIP_DTS_BUILD=1 \
     OPENCLAW_PREFER_PNPM=1 \
     OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB=4352
-ADD --checksum=sha256:66ece75b5cce3d7860fe1c19b22830367e4e2edb9550a33659f47cc38b5e3b87 https://codeload.github.com/openclaw/openclaw/tar.gz/8c9b2cb02e839b61a73c9ed0c605fb02f49f51c7 /tmp/openclaw-source.tar.gz
+ADD --checksum=sha256:123aed87aa59c79a70d410b5a9ea61fe5b69b32a305b37fc6b948d32126a892e https://codeload.github.com/openclaw/openclaw/tar.gz/c690870c055d6fa0c7b421b5e95ed207b2f79704 /tmp/openclaw-source.tar.gz
 RUN tar -xzf /tmp/openclaw-source.tar.gz --strip-components=1 -C /app \
  && rm /tmp/openclaw-source.tar.gz \
  && npm install --global --no-audit --no-fund corepack@0.36.0 \
@@ -31,7 +31,7 @@ COPY --from=openclaw-release /app/dist/build-info.json /tmp/release-build-info.j
 COPY scripts/check-slack-routing.ts /tmp/check-slack-routing.ts
 RUN node /tmp/check-slack-routing.ts identity /app /tmp/release-build-info.json
 COPY scripts/openclaw-plugin-capture.patch /tmp/openclaw-plugin-capture.patch
-ADD --checksum=sha256:54e23a8427f496fc57c0369f797f4d2978dc66e6a4c1ec7ce09022fa52451b04 https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/8a0243b47c213ab2723a378216f656372b78d894/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
+ADD --checksum=sha256:3a69f61e50b23db39c95e80d14e24dab5458af85596207ff3e44208eba87ac74 https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/524f0c8b0d9418c856af5ab876e25203b0f5a9b0/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
 RUN git apply --check /tmp/openclaw-plugin-capture.patch \
  && git apply /tmp/openclaw-plugin-capture.patch \
  && git apply --check /tmp/openclaw-slack-routing.patch \

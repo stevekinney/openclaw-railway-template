@@ -1,27 +1,26 @@
 diff --git a/docker-entrypoint.mjs b/docker-entrypoint.mjs
-index 741db63..e2feb30 100644
+index c191e5c..e2feb30 100644
 --- a/docker-entrypoint.mjs
 +++ b/docker-entrypoint.mjs
-@@ -1,11 +1,14 @@
- // Image activation owns unattended retained-volume repair; ordinary CLI startup only admits state.
- import { spawn } from "node:child_process";
--import { createHash } from "node:crypto";
+@@ -1,7 +1,66 @@
++// Image activation owns unattended retained-volume repair; ordinary CLI startup only admits state.
++import { spawn } from "node:child_process";
 +import { createHash, randomUUID } from "node:crypto";
  import fs from "node:fs";
- import os from "node:os";
++import os from "node:os";
  import path from "node:path";
- import { fileURLToPath } from "node:url";
--import { getCommandOptionsWithRootOptions } from "./cli-root-options.mjs";
++import { fileURLToPath } from "node:url";
 +import {
 +  consumeRootCommandOptionToken,
 +  getCommandOptionsWithRootOptions,
 +} from "./cli-root-options.mjs";
- import {
-   GATEWAY_RUN_BOOLEAN_FLAGS,
-   GATEWAY_RUN_VALUE_FLAGS,
-@@ -14,6 +17,50 @@ import {
++import {
++  GATEWAY_RUN_BOOLEAN_FLAGS,
++  GATEWAY_RUN_VALUE_FLAGS,
++  isForegroundGatewayRunArgv,
++} from "./gateway-run-argv.mjs";
  
- const root = path.dirname(fileURLToPath(import.meta.url));
++const root = path.dirname(fileURLToPath(import.meta.url));
  const command = process.argv.slice(2);
 +const bundledPluginIdPattern = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u;
 +
@@ -70,37 +69,47 @@ index 741db63..e2feb30 100644
  
  function executable(name) {
    const candidates = name.includes(path.sep)
-@@ -36,11 +83,12 @@ function gatewayInvocation(program) {
-   if (!command.length) {
-     throw new Error("Docker entrypoint requires a command");
-   }
+@@ -20,19 +79,345 @@ function executable(name) {
+   return undefined;
+ }
+ 
+-function activate() {
++function gatewayInvocation(program) {
++  if (!command.length) {
++    throw new Error("Docker entrypoint requires a command");
++  }
 +  const selection = selectedBundledPluginIds(command);
-   let argv;
-   if (program === fs.realpathSync(process.execPath) && command[1]) {
-     let entry;
-     try {
--      entry = fs.realpathSync(command[1]);
++  let argv;
++  if (program === fs.realpathSync(process.execPath) && command[1]) {
++    let entry;
++    try {
 +      entry = fs.realpathSync(selection.cleaned[1]);
-     } catch {
-       return undefined;
-     }
-@@ -51,9 +99,9 @@ function gatewayInvocation(program) {
-     ) {
-       return undefined;
-     }
--    argv = [process.execPath, entry, ...command.slice(2)];
++    } catch {
++      return undefined;
++    }
++    if (
++      !["openclaw.mjs", "dist/index.js", "dist/entry.js", "dist/entry.mjs"].some(
++        (file) => entry === path.join(root, file),
++      )
++    ) {
++      return undefined;
++    }
 +    argv = [process.execPath, entry, ...selection.cleaned.slice(2)];
-   } else if (program === path.join(root, "openclaw.mjs")) {
--    argv = [process.execPath, program, ...command.slice(1)];
++  } else if (program === path.join(root, "openclaw.mjs")) {
 +    argv = [process.execPath, program, ...selection.cleaned.slice(1)];
-   } else {
-     return undefined;
-   }
-@@ -67,7 +115,172 @@ function gatewayInvocation(program) {
-     mode: "command-path",
-   });
-   // Reset owns deletion before initialization; do not migrate state it will discard.
--  return options && !options.commandOptions.includes("--reset") ? options : undefined;
++  } else {
++    return undefined;
++  }
++  if (!isForegroundGatewayRunArgv(argv)) {
++    return undefined;
++  }
++  const options = getCommandOptionsWithRootOptions(argv, {
++    commandPath: ["gateway"],
++    booleanFlags: [...GATEWAY_RUN_BOOLEAN_FLAGS],
++    valueFlags: [...GATEWAY_RUN_VALUE_FLAGS],
++    mode: "command-path",
++  });
++  // Reset owns deletion before initialization; do not migrate state it will discard.
 +  return options && !options.commandOptions.includes("--reset")
 +    ? { ...options, command: selection.cleaned, selectedPlugins: selection.selectors }
 +    : undefined;
@@ -267,19 +276,35 @@ index 741db63..e2feb30 100644
 +  } finally {
 +    fs.rmSync(temporary, { force: true });
 +  }
- }
- 
- // Doctor owns this marker: it skips its full pre-repair capture while the marker
-@@ -91,8 +304,19 @@ async function activate() {
++}
++
++// Doctor owns this marker: it skips its full pre-repair capture while the marker
++// exists and creates it only after a capture is sealed. A container keeps its
++// image, environment, and mounts across stop/start, and its writable layer survives
++// them, so a new image or recreated container starts without the marker.
++const ACTIVATION_MARKER_ENV = "OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER";
++
++function activationMarker(rootOptions) {
++  const key = createHash("sha256")
++    .update(JSON.stringify([root, rootOptions]))
++    .digest("hex")
++    .slice(0, 32);
++  return path.join(os.tmpdir(), `openclaw-image-activation-${process.getuid?.() ?? "user"}-${key}`);
++}
++
++async function activate() {
+   const program = command[0] && executable(command[0]);
+   if (!program) {
+     console.error("OpenClaw container activation command was not found");
      process.exitCode = 127;
      return;
    }
 +  const selection = selectedBundledPluginIds(command);
-   const invocation = gatewayInvocation(program);
++  const invocation = gatewayInvocation(program);
 +  if (selection.selectors.length && !invocation) {
 +    throw new Error("--select-bundled-plugin requires a foreground Gateway command");
 +  }
-   if (invocation) {
++  if (invocation) {
 +    // Validate every selected bundle before any child can mutate state.
 +    validateSelectedBundles(invocation.selectedPlugins);
 +  }
@@ -287,13 +312,18 @@ index 741db63..e2feb30 100644
 +  // and state location already completed Doctor; Gateway state admission owns the boot.
 +  const activation = invocation && imageActivation(invocation);
 +  if (invocation && !activationCompleted(activation)) {
-     let interrupted;
-     let child;
-     const listeners = new Map();
-@@ -105,36 +329,76 @@ async function activate() {
-       process.on(signal, listener);
-       listeners.set(signal, listener);
-     }
++    let interrupted;
++    let child;
++    const listeners = new Map();
++    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
++      const listener = () => {
++        interrupted ??= signal;
++        // Doctor's maintenance barriers own INT/TERM; HUP/QUIT must use that drain too.
++        child?.kill(signal === "SIGHUP" || signal === "SIGQUIT" ? "SIGTERM" : signal);
++      };
++      process.on(signal, listener);
++      listeners.set(signal, listener);
++    }
 +    const runChild = (args, env) =>
 +      new Promise((resolve, reject) => {
 +        if (interrupted) {
@@ -326,33 +356,12 @@ index 741db63..e2feb30 100644
 +      }
 +      return false;
 +    };
-     const env = {
-       ...process.env,
-       [ACTIVATION_MARKER_ENV]: activationMarker(invocation.rootOptions),
-     };
++    const env = {
++      ...process.env,
++      [ACTIVATION_MARKER_ENV]: activationMarker(invocation.rootOptions),
++    };
 +    const doctor = [...invocation.rootOptions, "doctor", "--fix", "--non-interactive"];
-     try {
--      child = spawn(
--        process.execPath,
--        [
--          path.join(root, "openclaw.mjs"),
--          ...invocation.rootOptions,
--          "doctor",
--          "--fix",
--          "--non-interactive",
--        ],
--        { stdio: "inherit", env },
--      );
--      /** @type {Error | undefined} */
--      let failure;
--      child.on("error", (error) => {
--        failure = error;
--      });
--      const outcome = await new Promise((resolve) => {
--        child.once("close", (code, signal) => resolve({ code, signal }));
--      });
--      if (failure) {
--        throw failure;
++    try {
 +      if (invocation.selectedPlugins.length) {
 +        // Plugin installation refuses a config that needs migration, such as keys a
 +        // newer release retired. Doctor repairs that config first, so an existing
@@ -382,31 +391,33 @@ index 741db63..e2feb30 100644
 +        if (failed(installed)) {
 +          return;
 +        }
-       }
--      const signal = interrupted ?? outcome.signal;
--      if (signal || outcome.code !== 0) {
--        process.exitCode = signal ? 128 + os.constants.signals[signal] : (outcome.code ?? 1);
++      }
 +      const repaired = await runChild(doctor, env);
 +      if (failed(repaired)) {
-         return;
-       }
-     } finally {
-@@ -142,9 +406,14 @@ async function activate() {
-         process.off(signal, listener);
-       }
-     }
++        return;
++      }
++    } finally {
++      for (const [signal, listener] of listeners) {
++        process.off(signal, listener);
++      }
++    }
 +    // Record only after Doctor succeeded; a failed or interrupted run never stamps activation.
 +    recordActivation(activation);
 +    console.log("OpenClaw image activation: Doctor completed successfully");
 +  } else if (invocation) {
 +    console.log("OpenClaw image activation unchanged: continuing to Gateway state admission");
-   }
++  }
    // Replace the adapter so tini continues to supervise the original command directly.
 -  process.execve(program, command, process.env);
 +  process.execve(program, invocation?.command ?? command, process.env);
  }
  
  try {
+-  activate();
++  await activate();
+ } catch (error) {
+   console.error(
+     `OpenClaw container activation failed: ${error instanceof Error ? error.message : String(error)}`,
 diff --git a/extensions/codex/doctor-contract-api.cold.test.ts b/extensions/codex/doctor-contract-api.cold.test.ts
 index d4bff2c..b3271d9 100644
 --- a/extensions/codex/doctor-contract-api.cold.test.ts
@@ -535,7 +546,7 @@ index a38339c..21e3c4f 100644
 @@ -581,9 +581,24 @@ async function readDirectoryEntries(directory: string) {
    }
  }
-
+ 
 +/**
 + * Declare exactly what this migration reads for ownership or may modify: each legacy
 + * sidecar, each session index, and the shared SQLite plugin-state database. Read-only
@@ -557,49 +568,16 @@ index a38339c..21e3c4f 100644
 +  resources.set(path.join(params.stateDir, "state", "openclaw.sqlite"), "sqlite");
 +  return [...resources].map(([resourcePath, kind]) => ({ path: resourcePath, kind }));
  }
-
+ 
  export async function detectLegacySessionBindingSidecars(params: MigrationParams) {
-diff --git a/extensions/codex/worker-entry-contract.test.ts b/extensions/codex/worker-entry-contract.test.ts
-new file mode 100644
-index 0000000..40e94ac
---- /dev/null
-+++ b/extensions/codex/worker-entry-contract.test.ts
-@@ -0,0 +1,21 @@
-+import { readFileSync } from "node:fs";
-+import path from "node:path";
-+import { describe, expect, it } from "vitest";
-+
-+const packageJson = JSON.parse(
-+  readFileSync(path.join(import.meta.dirname, "package.json"), "utf8"),
-+) as {
-+  openclaw?: { build?: { workerEntries?: unknown } };
-+};
-+
-+describe("Codex runtime worker packaging", () => {
-+  it("publishes every worker required by the Codex runtime", () => {
-+    expect(packageJson.openclaw?.build?.workerEntries).toEqual(
-+      expect.arrayContaining([
-+        "./stdio.worker.ts",
-+        "./catalog-page.worker.ts",
-+        "./session-history.worker.ts",
-+      ]),
-+    );
-+  });
-+});
 diff --git a/packages/worker-runtime/src/worker-task-server.test.ts b/packages/worker-runtime/src/worker-task-server.test.ts
-index f817b0e..ee67d96 100644
+index 284f1b2..e7b2b0f 100644
 --- a/packages/worker-runtime/src/worker-task-server.test.ts
 +++ b/packages/worker-runtime/src/worker-task-server.test.ts
-@@ -1,4 +1,5 @@
- import { EventEmitter, once } from "node:events";
-+import { setImmediate as nextTurn } from "node:timers/promises";
- import { MessageChannel } from "node:worker_threads";
- import { afterEach, expect, it, vi } from "vitest";
- import {
-@@ -210,3 +211,115 @@ it("preserves transferred results, failures, and resource ordering for synchrono
+@@ -278,3 +278,115 @@ it.each([false, true])(
      }
-   }
- });
+   },
+ );
 +
 +function replyHost() {
 +  return {
@@ -713,60 +691,54 @@ index f817b0e..ee67d96 100644
 +  );
 +});
 diff --git a/packages/worker-runtime/src/worker-task-server.ts b/packages/worker-runtime/src/worker-task-server.ts
-index 7fc90d7..bd3b040 100644
+index fedfa87..fbeaa40 100644
 --- a/packages/worker-runtime/src/worker-task-server.ts
 +++ b/packages/worker-runtime/src/worker-task-server.ts
-@@ -77,6 +77,8 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
-     encodeResourceError?: (error: unknown) => unknown;
-     /** Unknown native state cannot publish a reusable task failure before isolate exit. */
-     retireOnError?: boolean;
-+    /** Wake a synchronous consumer only after its reply or resource receipt is queued. */
-+    onReplySent?: () => void;
-   },
-   host: WorkerTaskServerHost<TaskContext>,
- ): void {
-@@ -127,7 +129,11 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
+@@ -131,9 +131,13 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
    };
    const finish = () => {
      if (!retiring) {
--      host.onIdle();
+-      // Admitted cleanup may still retain resources after the task reply.
+-      if (pendingResourceClosures === 0) {
+-        host.onIdle();
 +      try {
 +        options.onReplySent?.();
 +      } finally {
-+        host.onIdle();
-+      }
++        // Admitted cleanup may still retain resources after the task reply.
++        if (pendingResourceClosures === 0) {
++          host.onIdle();
++        }
+       }
        return;
      }
-     // Queued resource receipts depend on execution. Join them after returning,
-@@ -214,8 +220,12 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
+@@ -225,8 +229,12 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
            .finally(() => {
              receipt.close();
              pendingResourceClosures--;
--            if (!active && !retiring) {
+-            if (!active && !retiring && pendingResourceClosures === 0) {
 -              host.onIdle();
 +            try {
 +              options.onReplySent?.();
 +            } finally {
-+              if (!active && !retiring) {
++              if (!active && !retiring && pendingResourceClosures === 0) {
 +                host.onIdle();
 +              }
              }
            });
          return;
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index feb9d6a..baa4195 100644
+index 587d7a8..b162cc8 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -163,6 +163,8 @@ settings:
+@@ -163,6 +163,7 @@ settings:
    excludeLinksFromLockfile: false
-
+ 
  overrides:
-+  undici@>=8.0.0 <8.12.3: 8.12.3
-+  '@github/copilot-sdk@1.0.25>zod': 4.6.7
++  undici@>=8.0.0 <8.12.5: 8.12.4
+   '@microsoft/teams.apps@2.1.1>@azure/msal-node': 7.1.2
    '@lancedb/lancedb>@huggingface/transformers': '-'
    baileys>sharp: '-'
-   baileys>audio-decode: 3.12.0
-@@ -179,7 +181,8 @@ overrides:
+@@ -180,7 +181,8 @@ overrides:
    '@aws-sdk/core': 3.979.1
    '@aws-sdk/credential-provider-node': 3.972.92
    '@aws-sdk/xml-builder': 3.972.42
@@ -776,69 +748,146 @@ index feb9d6a..baa4195 100644
    axios: 1.21.0
    fast-uri: 4.2.3
    follow-redirects: 1.16.2
-@@ -4386,49 +4389,58 @@ packages:
-     resolution: {integrity: sha512-pNjCd0q8femu8zRtt96+i8peDHARkJhkf494CsmZhtDJCOg8+RA9VoqJch4GlgOx4qGNH6mF5x5o3k/Ub/O6XA==}
-     cpu: [arm64]
-     os: [darwin]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-darwin-x64@1.0.25':
-     resolution: {integrity: sha512-xg3m86m4D72tNOVlfnCZ60/QHhlJ+iXlZ+Ms33vCVhGyT1DOLbdoTOgdyuPuWVAmE5IUvDv2DDNvZgg/ZgKDmQ==}
-     cpu: [x64]
-     os: [darwin]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-linux-arm64@1.0.25':
-     resolution: {integrity: sha512-vh5o1qD+w4LwyCb9O6gId+f9xR4LThyNnzzLrfBA5c8cMidhV2qljHJR+pXGu2fT+IWQJlC9wZadQhcbRcO8wg==}
-     cpu: [arm64]
-     os: [linux]
-     libc: [glibc]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-linux-x64@1.0.25':
-     resolution: {integrity: sha512-36Tv2Xs18zMnKDXB5YkfL0s0vZPkdu/lKHa1wYLwicHj/u4TIvr7/ogGsiya8PoqSlKEG8ar+ALokRkX8zYMEg==}
-     cpu: [x64]
-     os: [linux]
-     libc: [glibc]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-linuxmusl-arm64@1.0.25':
-     resolution: {integrity: sha512-f7lFJM4j6mDlxtdmDw0pP+TXHHnpJr5pwuwRkcpAJDLwtKiWaMVKeCUpfKGabEakfbOt4wCZwl0B4s69tsrYtA==}
-     cpu: [arm64]
-     os: [linux]
-     libc: [musl]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-linuxmusl-x64@1.0.25':
-     resolution: {integrity: sha512-EuuYYmJ/2Y6Du+QwIMqMHHr9WllMWwwa6pHNuacveVOGR6JsxB4CoYUnCU5q8c6ZK1uyqvbv+T0BctLHMjXbBw==}
-     cpu: [x64]
-     os: [linux]
-     libc: [musl]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-win32-arm64@1.0.25':
-     resolution: {integrity: sha512-nYdOLwLkAjFRhqQgkj/GLF0AWWVxBVL1BfN6ZyuOsjBngVKIxPRXTPIW7Gpo+GpVYju27Mmwy1Zrvo8HEsT31A==}
-     cpu: [arm64]
-     os: [win32]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-win32-x64@1.0.25':
-     resolution: {integrity: sha512-7QsDyxBysOIuMnih9hYsCA5sRPpH4DC80yIjutsSN80iCmZxqz0YH61fI1oAq4dv+suRO7SBQcI3WKWAuw51Ow==}
-     cpu: [x64]
-     os: [win32]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk@1.0.25':
-     resolution: {integrity: sha512-TtN0wKSTPu/EQklRa525UmsjzFO3tg4lHN2x+DCNTMElVUwkUEV1XFlH8atqel/1oaFud3XWPVDtqNw90molDg==}
-     engines: {node: ^20.19.0 || >=22.12.0}
-+    deprecated: 'Deprecated: migrate to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@google/genai@2.32.0':
-     resolution: {integrity: sha512-60c79uXpR0a47bmGqDxbXEBuQUalNmwo5mx5kqb91jIW4FoqpsLSt86DeVhRhtH5+s/16Wqxt3sXzFQn2U1OHQ==}
-@@ -4487,11 +4499,11 @@ packages:
+@@ -403,7 +405,7 @@ importers:
+         version: 12.2.1
+       openai:
+         specifier: 7.47.0
+-        version: 7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7)
++        version: 7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7)
+       p-limit:
+         specifier: 7.3.3
+         version: 7.3.3
+@@ -728,7 +730,7 @@ importers:
+     dependencies:
+       openai:
+         specifier: 7.47.0
+-        version: 7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7)
++        version: 7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7)
+       zod:
+         specifier: 4.6.7
+         version: 4.6.7
+@@ -1786,7 +1788,7 @@ importers:
+         version: 21.2.0
+       openai:
+         specifier: 7.47.0
+-        version: 7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7)
++        version: 7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7)
+       typebox:
+         specifier: 1.4.3
+         version: 1.4.3
+@@ -2940,7 +2942,7 @@ importers:
+         version: 1.44.0
+       openai:
+         specifier: 7.47.0
+-        version: 7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7)
++        version: 7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7)
+       partial-json:
+         specifier: 0.1.7
+         version: 0.1.7
+@@ -3603,34 +3605,18 @@ packages:
+     resolution: {integrity: sha512-m4NXseF9dURaZISxetzArUAE+GfaFfbMitL0QyV4F2VH93pnhb+LHcNM5yzbvHutFDTT/kV5HfJ+JZWivumFeA==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/credential-provider-env@3.972.74':
+-    resolution: {integrity: sha512-rsRJcW2iFUhCgclyD6OSbMEaPl8Eu0qSeRZb2uuCK1ViZ66hl5wOe/p6Vr6MO3b+ydyKgFeqza2p6tZThvILlw==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/credential-provider-env@3.972.80':
+     resolution: {integrity: sha512-uO5TiSvb6j1w9RTe5z28OaOmsrOxVQUPaC5+wZl50RfOXcrYD/KgnS8I9lfyGXc7sGbkCopK6VnhNIAoLqfewQ==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/credential-provider-http@3.972.76':
+-    resolution: {integrity: sha512-pnKdh0Br7OJPj+7qKjzgTfDTFW0RhEMKXNDR2jv9CAM4oHuG/4z3hRh8KtutLfpmItuRtDbKBmwWkDqHwwAWXw==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/credential-provider-http@3.972.82':
+     resolution: {integrity: sha512-vQzlDHlC24Yz42p+rT4NBoP/5VdetkBoujbOLq9h6QYWC8THuZSPYnXIR9OP3XcOrdMgPBBipOrdssfxnIiWUg==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/credential-provider-ini@3.973.19':
+-    resolution: {integrity: sha512-kcjvAxqQEV8yuwkX58RelNn3ne65o7JgRWf3Z/gVvbi7Xuw1qSDLJlatrLD76+40cmRxmNkLxBoyp/vAQChQ5g==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/credential-provider-ini@3.973.25':
+     resolution: {integrity: sha512-b5xl71uCRdWsu7P1VeGpiGuCf6zfYETsSNOv8AmYVTrsgbvTJRXdmmOPVfxkvGGVNsiKkGctClQW3jAn0SZLug==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/credential-provider-login@3.972.81':
+-    resolution: {integrity: sha512-CeQHSbE2CnVdaHIJ/NayRaCecIER+Pm9faUPkmRATO54rCoMTEPSbVieGHzEwvm1dZM2HIs6qQZCznhayNTWJQ==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/credential-provider-login@3.972.87':
+     resolution: {integrity: sha512-C4ZFmcwM+Zj14Z8huVUk54Gv4uzT1ZdzG9cY3Gdh8FePakq7Bss1OFsgZjAhWFOkFOGpBvFBeu0OWjWf8HNKRQ==}
+     engines: {node: '>=20.0.0'}
+@@ -3639,26 +3625,14 @@ packages:
+     resolution: {integrity: sha512-jC3zmOo7Qxlk+oBivvSsS1Ph7sFGm0QfuhqDGbqgRXi4cxUYMG+dWtBwS2XYYXgc8TIVXJiwgQ65sbNpbYupTA==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/credential-provider-process@3.972.74':
+-    resolution: {integrity: sha512-Yj6kZFJQdbR+PygTkqdVLPHHpdDpOS9GCYVcDCuweCRRig9LF24ELQBMfyUw1vspvrZJUfnOGVyMjhaL094ahw==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/credential-provider-process@3.972.80':
+     resolution: {integrity: sha512-xqfixO5aclje7tbQJDias+iNND5wp/3QZixCdZcVQpgWPTZ0V5DfTW9A804A5Z7ezu7sH3WRO+vzUjtiJBA8yg==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/credential-provider-sso@3.973.18':
+-    resolution: {integrity: sha512-FnpPhdY4qUGtX/8X6eKxh+uD+9Y19i9FYibgk4SBe0M935s9vocHkHzaxaMNk+YkHmvzgdu8cHA5SCoeU+kkew==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/credential-provider-sso@3.973.24':
+     resolution: {integrity: sha512-nlg3BKG03Cgzvv/dMnhxvDJPhAhQSpaN0RUdwgU7ziwkasoev7iI8el8Xy4Rd5sqzgaDUbV269fOXck5SargqA==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/credential-provider-web-identity@3.972.80':
+-    resolution: {integrity: sha512-TJF25Ndwy2HxcVj6oxMgp8qVlJAawlExHYBXqhuC6Zt2m+A7WpdkjBD6QglNbiArlteYljZHEY3R7KKmno6ISA==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/credential-provider-web-identity@3.972.86':
+     resolution: {integrity: sha512-zKTyLJBEyfQBVlYqT6Jt+mYV4r8kGbWM7dn6v4Y4MRARizhYafjDXP/iMu76UMRhToSPNmIKX1XAb24gtpBFIA==}
+     engines: {node: '>=20.0.0'}
+@@ -3683,10 +3657,6 @@ packages:
+     resolution: {integrity: sha512-pNkKv8TlxEBpL26J8zpeHLzW//As72QapCPfciTs7k7H+ppFZxE/zVteAH9zdFI83Xx7Ki5rE0hJjVh+TmOH7g==}
+     engines: {node: '>= 14.0.0'}
+ 
+-  '@aws-sdk/nested-clients@3.997.48':
+-    resolution: {integrity: sha512-B01jdXJtAW/XOiUzGdI2mz67WyEHbGEc9X6Euzw3bjLAa+txTqdZDER4X2FsIEcXzV2ABqudVZ5thali8tCCzQ==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/nested-clients@3.997.54':
+     resolution: {integrity: sha512-/OczlavsS7U5sOodRO10Ug4R/AKFVZiXTstKipWe68EfjPkmdDFNXNl9FCJyXWkg1DG6RBm3qAuVB8FNW9O8KQ==}
+     engines: {node: '>=20.0.0'}
+@@ -3695,26 +3665,14 @@ packages:
+     resolution: {integrity: sha512-ACJ3DWmniBWI4mppBd9ro4aHwF68ImxyZnh/2fgDJHsZesNSByOU2tC/E9uhHX2FPhxrdzfRGnA2REgiNeIwwA==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/signature-v4-multi-region@3.996.48':
+-    resolution: {integrity: sha512-cFDXfEbXaGwbnpvR/DyqfxfjxpjXVRVthQLgkwvcfDS5u3+8G9WSj1X1Ag/pTRg/QOeOno1Tq3ycEdrKsCUcOA==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/signature-v4-multi-region@3.996.51':
+     resolution: {integrity: sha512-+aHvUugVBuMPXxgkPfWnTMyGdE/yWS8GHi5+qQ37HowS0YqzrbuaDLznj+Dtmtu5jgCdqz36gXmujOToUhNNWw==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/token-providers@3.1150.0':
+-    resolution: {integrity: sha512-wDU36ofhabZYu+d2KSriyDbwzxNoaOp+4dG0p3qkabk7HeALR5nIWyQbjoyJZLn3iqWkv/xNdyUfbfevDVDzzg==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/token-providers@3.1161.0':
+     resolution: {integrity: sha512-ypbXSofNcSHwf/KA40bFCXJb0MLaAKrfT7sot4dFaA+2lsuXNah4zLRJIAU7Qmvs9PFJ6rnY0bZFEC+mE7attA==}
+     engines: {node: '>=20.0.0'}
+ 
+-  '@aws-sdk/types@3.974.6':
+-    resolution: {integrity: sha512-v/clNZzZnDxGyvpHMOGpJKVXFAExJzUNAAjaWGdcx8QAcXLGwTaOkw33p5SHAi0YAioK32xB3hWwOekRVfmfKg==}
+-    engines: {node: '>=20.0.0'}
+-
+   '@aws-sdk/types@3.975.0':
+     resolution: {integrity: sha512-WQlhs6juByzWOzj5fwxOx0mPJaEqMcG/sDpl3Id61B3XhKE63xY+0QWcnG+sWR/sCfprmreyUo1lM7IKZmHMzw==}
+     engines: {node: '>=20.0.0'}
+@@ -4493,11 +4451,11 @@ packages:
      resolution: {integrity: sha512-84/0u0kqKy4qcKupIDaTtbkmk+3qFDuMzxTC0NPfVlHcUT+jHGdP+QCqwEw94/GJxRezDeBLwxaclkBZgCdeUg==}
      hasBin: true
-
+ 
 -  '@hono/node-server@2.1.5':
 -    resolution: {integrity: sha512-MgP/I06GdvsilDspMk/qmRzpk8LOUStP6jFAbSRi40W09DhoyUn+Mj7eyKICPqeYKybOjVFLVIAQzvu1bfIa7Q==}
 +  '@hono/node-server@2.1.11':
@@ -847,122 +896,892 @@ index feb9d6a..baa4195 100644
      peerDependencies:
 -      hono: ^4 || ^5.0.0-0
 +      hono: 4.13.19
-
+ 
    '@huggingface/tokenizers@0.2.0':
      resolution: {integrity: sha512-LidMHe1FpcSYH4vcSjXooda34pC0M8m1gmDOv7SQi6Iv+ib1zX7J3sHBCC9/3FPCkn2k1b55FneVqMRxrr99pg==}
-@@ -5370,7 +5382,7 @@ packages:
+@@ -4557,201 +4515,101 @@ packages:
+   '@keyv/serialize@1.1.1':
+     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
+ 
+-  '@koromix/koffi-android-arm64@3.3.3':
+-    resolution: {integrity: sha512-c8iDq/mPXkgQmrmZ6SpqWIVF3ZnJEpjVQswzKzbrCSdr68pmSY/cNj1t4qvv32T8nNjW71/hB+E8Rq1+vVpmQg==}
+-    cpu: [arm64]
+-    os: [android]
+-
+   '@koromix/koffi-android-arm64@3.3.6':
+     resolution: {integrity: sha512-wxsPuEMDrqOR5RUdABYFNDTabhh/xwDetCUDI+/CN93QF1T7Yeq218kvDWmYT/g1wV2kU1aYdRO4D7cH9PDskw==}
+     cpu: [arm64]
+     os: [android]
+ 
+-  '@koromix/koffi-android-x64@3.3.3':
+-    resolution: {integrity: sha512-yAFu4oX6rpBCqr4HiGo3FpywmRN11LOSde4+GJZvfkFymqV3wZtx6TgVe8rZ4ogJZz9B8o1tDeKsZ6pqeoH40g==}
+-    cpu: [x64]
+-    os: [android]
+-
+   '@koromix/koffi-android-x64@3.3.6':
+     resolution: {integrity: sha512-fHZE6ejYLmAEe2eou2uoG61HUtolY45RhQEsTKAKNI5eKSW7Z2Jh8eP5EE+3CVQSbzbaMeHXRTcgEQGk5uEF5Q==}
+     cpu: [x64]
+     os: [android]
+ 
+-  '@koromix/koffi-darwin-arm64@3.3.3':
+-    resolution: {integrity: sha512-aFYI3YMdQWOAmHlVA+GfBlJZTpvfbUv/NoeBBkqblWN7BxuY02bkWMyoksUEl+mnx7ScoMonnjzXKJkNQXmR3w==}
+-    cpu: [arm64]
+-    os: [darwin]
+-
+   '@koromix/koffi-darwin-arm64@3.3.6':
+     resolution: {integrity: sha512-++V4qscXff/Ya5cE6vOPOomcxk3T5JQu81Uc0fvoso3VVELcoHt2/dz9E0FY0EPyQNIRcWOVg7CgvsPCKId9lg==}
+     cpu: [arm64]
+     os: [darwin]
+ 
+-  '@koromix/koffi-darwin-x64@3.3.3':
+-    resolution: {integrity: sha512-6Q8/DDhVADPMm3lFnZFJRETJtf485jZKzn1KogXeA9Gfztv/XMFiCOK4aEouFc256h9uWzC69mGimtcVcwK+Ww==}
+-    cpu: [x64]
+-    os: [darwin]
+-
+   '@koromix/koffi-darwin-x64@3.3.6':
+     resolution: {integrity: sha512-eOyit0eyfkmdXCNlOkG8cNtpQUx+dikr1QsozJdwm7/zH1u7KP5dRtmsaGUMLSUY7cVYSRTUStkwHBrHjBtuzw==}
+     cpu: [x64]
+     os: [darwin]
+ 
+-  '@koromix/koffi-freebsd-arm64@3.3.3':
+-    resolution: {integrity: sha512-IynEDMMU9pp7EVVqQwXVU9x0JH7Opj8KB0wbcKgYNEhRM9eGzJ4ai7iwG8y8tdD/Y8niSVrVTj5WLNCCvUWXIw==}
+-    cpu: [arm64]
+-    os: [freebsd]
+-
+   '@koromix/koffi-freebsd-arm64@3.3.6':
+     resolution: {integrity: sha512-7teGsq2BukkLZ60xxq4KyPxeJct51nV1G/MfNj8IoMTqlpd35w4aiIIoFWVwLL3j3DdT95Ye/FpVY4C7ZEuMHg==}
+     cpu: [arm64]
+     os: [freebsd]
+ 
+-  '@koromix/koffi-freebsd-ia32@3.3.3':
+-    resolution: {integrity: sha512-5b4W9jX+wmfWn9vG7DvKIrNhhRpPDAx7YQV5i9epUR0Ogxz4s4a3APz/beLCvgHt4WhaSRrazxGYQz1oFOlfow==}
+-    cpu: [ia32]
+-    os: [freebsd]
+-
+   '@koromix/koffi-freebsd-ia32@3.3.6':
+     resolution: {integrity: sha512-WA7qEAMxTWS2WSFDceETVJTFrZgRwNvfG+FJpCC2XkJXftHwOhv8/X6d5HUEXh361sd7HwCHoT1wypL0nvI7Mw==}
+     cpu: [ia32]
+     os: [freebsd]
+ 
+-  '@koromix/koffi-freebsd-x64@3.3.3':
+-    resolution: {integrity: sha512-+NmMrp3ji1NN4PTaLaXDCKMaJ5Fl+0+nrClmtsu/7wi+fjCrCSGMrJZUmTIJPm1nd8Z5fMRjWesiVvQiy/ETDg==}
+-    cpu: [x64]
+-    os: [freebsd]
+-
+   '@koromix/koffi-freebsd-x64@3.3.6':
+     resolution: {integrity: sha512-OQ/eBhGefbtxcPs5VDkK9mwxoIeSwrIriOT1/JHHA/tbNAXdC0GiAYsBw82T4L4r2u0TuJ0CbgN3HrulzdPPig==}
+     cpu: [x64]
+     os: [freebsd]
+ 
+-  '@koromix/koffi-linux-arm64@3.3.3':
+-    resolution: {integrity: sha512-y7UHjwOKbj2IjIpWtHmI8LEKXchidt47k605DCv5+YQMIDTbzhz/i3zTI1kRp6EYBLTBwRkR1X1PGt3uUi+rKQ==}
+-    cpu: [arm64]
+-    os: [linux]
+-
+   '@koromix/koffi-linux-arm64@3.3.6':
+     resolution: {integrity: sha512-8LuJcdH74wTg7JcZjnRnb3z+qWPKcEDSv8HRPkWTVD56TFm0CXZXgl/WJ4maDbWem6ZoXxc87a8nQEA+wABzNA==}
+     cpu: [arm64]
+     os: [linux]
+ 
+-  '@koromix/koffi-linux-arm@3.3.3':
+-    resolution: {integrity: sha512-K+NFO4/SiF4ANCS1ykem36wbEjfBJKsaakLKZ+6LbaLqyLjHHGky4fEIgipac/+XJtD4ZXjhexPIVjwzkO+rMQ==}
+-    cpu: [arm]
+-    os: [linux]
+-
+   '@koromix/koffi-linux-arm@3.3.6':
+     resolution: {integrity: sha512-0uo15z9L7GsAEGvPCVKcXzCtRJCyghCYDrWO2L3vXk4G5lgk+OBvWS7RmlDZ99X/A0oDiL3vLCplGaBCEZZ8Eg==}
+     cpu: [arm]
+     os: [linux]
+ 
+-  '@koromix/koffi-linux-ia32@3.3.3':
+-    resolution: {integrity: sha512-dbcpe7IrWr18AAbIKa/RvJ8pM1lEpSELWYW6wsEBIYw/RTLfXqWJ6d9Ya0NWJgHTW+N7783KVQaV5c1Sr3ONDQ==}
+-    cpu: [ia32]
+-    os: [linux]
+-
+   '@koromix/koffi-linux-ia32@3.3.6':
+     resolution: {integrity: sha512-aTOjTMdy2Q6JqNA9KkT2OaCs77d0TzEG5KipfinzDyiV9DkYyUCvFykIY5GDHCUKXyJi+xy1IfuUxeL64wzzBQ==}
+     cpu: [ia32]
+     os: [linux]
+ 
+-  '@koromix/koffi-linux-loong64@3.3.3':
+-    resolution: {integrity: sha512-kbJFmWSoDHGZgxgDhInuvDi8MzrHafBfQ7iWN5P+nHv297beQXrHecFfCNBApnG9d2wrhEoY+EH/TdITuvaSwQ==}
+-    cpu: [loong64]
+-    os: [linux]
+-
+   '@koromix/koffi-linux-loong64@3.3.6':
+     resolution: {integrity: sha512-m33Zjrhj2Atpkcr0We61V2Zjm8wFb79QOtaOfzttmNFQMtryYpWZ4CBxx4gLKvcrR7NcK3GV/D9Qi2M0ppWK7A==}
+     cpu: [loong64]
+     os: [linux]
+ 
+-  '@koromix/koffi-linux-ppc64@3.3.3':
+-    resolution: {integrity: sha512-YwGxjudYHsiDZ6qH4WmEawHXmTaZzjiZ4xdjcbzsVHqNvgZ3Nz7WG03PybecJ+BVH2vqBOntGZ2VsG/sL0WY1g==}
+-    cpu: [ppc64]
+-    os: [linux]
+-
+   '@koromix/koffi-linux-ppc64@3.3.6':
+     resolution: {integrity: sha512-L1+1cjH5GtNtv7TYWy469jsDberOOwCfE96h0AWFKrVHycDn8hTKH5fEA/er42R04lZiNWbiC0+sMb50enYRGw==}
+     cpu: [ppc64]
+     os: [linux]
+ 
+-  '@koromix/koffi-linux-riscv64@3.3.3':
+-    resolution: {integrity: sha512-k/txpUsOO/L4TexahQHxqdFRmBEGE+g++np9M5eNcsHWNXmazeWBrrfB9sjl6cZAP69KZFO0toP+ZMfDUDHmnQ==}
+-    cpu: [riscv64]
+-    os: [linux]
+-
+   '@koromix/koffi-linux-riscv64@3.3.6':
+     resolution: {integrity: sha512-VnzoNRg3MfTdGXLDtUrBj4wJnZD3buX6LajGrvYm5Mf1U132bzQwxP1ryZhs8Q0Cl1pTsN2fIovjNwpwE7Hs3A==}
+     cpu: [riscv64]
+     os: [linux]
+ 
+-  '@koromix/koffi-linux-x64@3.3.3':
+-    resolution: {integrity: sha512-AI4kcNNWeGmzQzsNb0S+ZL/ht4HMtDcQl5nYFkkuVUO2g1/2KdvNekkwNWhpp805mDbLSDoRZtlioHyH/v8poQ==}
+-    cpu: [x64]
+-    os: [linux]
+-
+   '@koromix/koffi-linux-x64@3.3.6':
+     resolution: {integrity: sha512-RTRbVTZ1rf1GFowSsbuU2acYoRq66ZwJGh+rTgau1Cat3muv2884p0FRH6UKfwlgWkpjIHJ7N8N0liM7Oe2eAQ==}
+     cpu: [x64]
+     os: [linux]
+ 
+-  '@koromix/koffi-openbsd-arm64@3.3.3':
+-    resolution: {integrity: sha512-NEbQMrixbAWSmWCh4XyHWuhgEqgO4tegWyHoJej7Q3PmyIlgxKHTcRZsjAJ9C3sfgBDNIqPWTjMy3KO2mqEp1g==}
+-    cpu: [arm64]
+-    os: [openbsd]
+-
+   '@koromix/koffi-openbsd-arm64@3.3.6':
+     resolution: {integrity: sha512-eXHyRZw/BACrBIuntkqlNTa8p8i9KobtREJjhxldsVoEPRQTREnhBq5IbqbvXesY89MwFGn4lHmzG1x5ueV63A==}
+     cpu: [arm64]
+     os: [openbsd]
+ 
+-  '@koromix/koffi-openbsd-ia32@3.3.3':
+-    resolution: {integrity: sha512-zGFX0KwZGmrV7AZY0+oozBpMuQZT7yQEY3NCDSb0rEqKyOrYLBNiXiXA5T8NSY3ipaW0b71L5Cu0KLKabdLY0A==}
+-    cpu: [ia32]
+-    os: [openbsd]
+-
+   '@koromix/koffi-openbsd-ia32@3.3.6':
+     resolution: {integrity: sha512-xbJYOFY0IAIx3nyNdYad5g2f8cNAOY8OBcjPDYRlc7gkqQiPNER9ZA9g+M2LuVf48i65ZCn11XaWDSQymDJJBg==}
+     cpu: [ia32]
+     os: [openbsd]
+ 
+-  '@koromix/koffi-openbsd-x64@3.3.3':
+-    resolution: {integrity: sha512-c1HMWkZPAZKQesKj2HqA6Zk1YEcv7Doc6JU9YJepXG8KpK4XZmI0L5vESSfySmidmasm05QDyLAcwDnNSvtfRA==}
+-    cpu: [x64]
+-    os: [openbsd]
+-
+   '@koromix/koffi-openbsd-x64@3.3.6':
+     resolution: {integrity: sha512-bNL4uIxUBhA93naaL3dWwXdLgQGAss6krDbwljO1uS3iJ+8K7KSo8EGbJfRYUf1L+ctaHTJuDwgZ1XTSEC9FQQ==}
+     cpu: [x64]
+     os: [openbsd]
+ 
+-  '@koromix/koffi-win32-arm64@3.3.3':
+-    resolution: {integrity: sha512-eL7gW4D22OBb3fi04s5ElzzNk+gkGEahaTNMB29UDLDeORe+0qIkhccBPovXW3/IRpdt8W7o8X2myUDXlTSYDQ==}
+-    cpu: [arm64]
+-    os: [win32]
+-
+   '@koromix/koffi-win32-arm64@3.3.6':
+     resolution: {integrity: sha512-WDVsrvWAaHbA7xiCMXX3PBmfDf4+VnfY67ryRAW86QNW8109W9WPS3YVGGD2YoPswDmSZsMBVzzZCEFUrLdJuA==}
+     cpu: [arm64]
+     os: [win32]
+ 
+-  '@koromix/koffi-win32-ia32@3.3.3':
+-    resolution: {integrity: sha512-3sw9vvQqro4yKsOWfKebzfTcdPKRwMrodGXWbfwkTsL61EQKdwsMNKA/0dDe0/ubAAZ0yPgstX8/gs94Svzfgw==}
+-    cpu: [ia32]
+-    os: [win32]
+-
+   '@koromix/koffi-win32-ia32@3.3.6':
+     resolution: {integrity: sha512-6hwsUGC7FCICiLdmEQwTK0+MOLmuraqWuVsUCBkdSCL6k62LQLScuTn2dzONFvN/H5EXq0zzX4ddgtq2abL/xQ==}
+     cpu: [ia32]
+     os: [win32]
+ 
+-  '@koromix/koffi-win32-x64@3.3.3':
+-    resolution: {integrity: sha512-tLTF17wl4CCwOlo1Tt0NbduwUduDvM6c8JSyearcLu6hpNHQo44RF3rKN2i7UkxwCqXyiudZK0lS421CC/TPZA==}
+-    cpu: [x64]
+-    os: [win32]
+-
+   '@koromix/koffi-win32-x64@3.3.6':
+     resolution: {integrity: sha512-g9KC6VKQLe88Tjgeubk3yhu0CjtqSeRq4XjWFWxUq4rsP0/wfLUBoeISvG60HoPmhYQp+U7hVd8Ms+amOMHDvA==}
+     cpu: [x64]
+@@ -5454,7 +5312,7 @@ packages:
      resolution: {integrity: sha512-sD4iLgOdRu6H1jMtRpFAb+fzJrrrM5WO/ojX+vNtR+si9WLuxWKFNjluBTTK6ea75x4BAAoswCF5YGUZKqW3vQ==}
      engines: {node: '>=22.19.0'}
      peerDependencies:
 -      undici: '>=8.5.0 <9'
-+      undici: 8.12.3
-
-   '@openclaw/uirouter@0.1.2':
-     resolution: {integrity: sha512-m2FOEvUfXXIrHa5VFJBV/1CtQt1NkvE9duGvURvExUCizryRGqSLlZdYvV+cXQqV4No4UPWhz2F5H+iNFNSljg==}
-@@ -6400,7 +6412,7 @@ packages:
++      undici: 8.12.4
+ 
+   '@openclaw/uirouter@0.1.3':
+     resolution: {integrity: sha512-mtn3bIR/SK4xWJQ4KkFw0tq0ZEb5AWOJ0bTNpfDJxM2edEowUbdfLFDOptGoUsrw1mgcSPvcYMtBRESfEDYZPQ==}
+@@ -5683,9 +5541,6 @@ packages:
+     resolution: {integrity: sha512-E3JkOlMBi3N8OGGkbl7tFyqk2MAS6/lySRZBK3Mu7AzjF1fT8oIChH9ChE48SUWzDn9Kdwta+G/p5LJ4xW4CLQ==}
+     engines: {node: '>=14'}
+ 
+-  '@oxc-project/types@0.154.0':
+-    resolution: {integrity: sha512-KYOUGQFlLWR+s4QMV2Q9ko38TZm7EdO87Qm7rvZLqk/webse/cDjtyxKhg/47l0byCbs/k46LT8qc4PKjAikzA==}
+-
+   '@oxc-project/types@0.155.0':
+     resolution: {integrity: sha512-SeE8JPwW1xs1tHeNycjUtUBdhorRa8o4jlvjwk49R7/Z291i+4DQa7JJIgOm/TaYQZx+QrPQbVJ/9c8dMIZN8Q==}
+ 
+@@ -6180,85 +6035,42 @@ packages:
+     resolution: {integrity: sha512-xBaJish5OeGmniDj9cW5PRa/PtmuVU3ziqrbr5xJj901ZDN4TosrVaNZpEiLZAxdfnhAe7uQ7QFWfjPe9d9K2Q==}
+     engines: {node: '>= 10'}
+ 
+-  '@rolldown/binding-android-arm-eabi@1.2.14':
+-    resolution: {integrity: sha512-aWR+XKH9+rW7m5fWq/5360J3mHycrx/o6xZM2DQFdJnTMdyP7/WzxPjhtLbVWdKo2y612/4U1bWqb3HQhiF7vg==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [arm]
+-    os: [android]
+-
+   '@rolldown/binding-android-arm-eabi@1.2.15':
+     resolution: {integrity: sha512-aLcgK9gIJ3YRvrrtfSBbRa27F5WrpiTaPulnFpsHPxpUHgFlSgnU4854MHwoRGEBhfRJDWCS2WQ7lIjskE9Olw==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+     cpu: [arm]
+     os: [android]
+ 
+-  '@rolldown/binding-android-arm64@1.2.14':
+-    resolution: {integrity: sha512-QiVxHofl6A8lQU7WAtOUY4QMVZXohxwz7WJJoeh8NBEUyKfIkMRKhYyq8az/1RypNiIXzNTtiS6KwHz0erxYRQ==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [arm64]
+-    os: [android]
+-
+   '@rolldown/binding-android-arm64@1.2.15':
+     resolution: {integrity: sha512-xD7DdZCrbThKuxNg7ooQmvp07ys4J/pnSEMTG3/OdOWl6daC67m/Q4fL78sRHMxTH/N4fGUbYhcPM0MF5WFHkg==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+     cpu: [arm64]
+     os: [android]
+ 
+-  '@rolldown/binding-darwin-arm64@1.2.14':
+-    resolution: {integrity: sha512-lTQOzHuBIooh3jIr5XINQkjPGEuGy+Dsy0meXDr6Sjty0b99kYgGh4uBC/8mJX1T0kC8d6S0aPP1Y+bHkh6aBw==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [arm64]
+-    os: [darwin]
+-
+   '@rolldown/binding-darwin-arm64@1.2.15':
+     resolution: {integrity: sha512-m2WuQ6r0B4OTYxyPpNLtXaMRbRDUbG8YQV2Q3KTdSSK8Th6KHCnC8jVCJt8bvYeSB5WivkkNbc85mKadaSdOxA==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+     cpu: [arm64]
+     os: [darwin]
+ 
+-  '@rolldown/binding-darwin-x64@1.2.14':
+-    resolution: {integrity: sha512-hyMKEGatjmBYCs/Q4sbIcL/GqpFEqsX3wc+HYVQ/85A4rxc1o7rPm4DUI4GV4k/h0ITddwFSGpqQunI14GXjTA==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [x64]
+-    os: [darwin]
+-
+   '@rolldown/binding-darwin-x64@1.2.15':
+     resolution: {integrity: sha512-5RtnsHM36nodM9WbMy+zip0LGS/G+y5wro5RHrpOlr4ac24+1zSi9kiV2MP1myZeZ/ifEHfulQcWjnAXzc2C2A==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+     cpu: [x64]
+     os: [darwin]
+ 
+-  '@rolldown/binding-freebsd-x64@1.2.14':
+-    resolution: {integrity: sha512-u371GbXoVXrEgP20PwzoGNOdAOqAMhzo19JzzY+V4YmmnC+DTOoqdbMu+O+54emM59Mik/UdrtWgcuEDKWRPKA==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [x64]
+-    os: [freebsd]
+-
+   '@rolldown/binding-freebsd-x64@1.2.15':
+     resolution: {integrity: sha512-g3l09pyFqhu+135JKkbkwiKGQmwU5hUMUPJ4VdBADvuqR8d33L6H578rh8m7rtxbdp+VmX/+nzI7nvhSZlzpUQ==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+     cpu: [x64]
+     os: [freebsd]
+ 
+-  '@rolldown/binding-linux-arm-gnueabihf@1.2.14':
+-    resolution: {integrity: sha512-BqwKsdZQf6EqVWr8fv2MrDYzAvOZ7+NYFSJESRGs87fkseEhs0TU9TXgRJTkZoRRkxTizyEg1LKUXfU3/78uqg==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [arm]
+-    os: [linux]
+-
+   '@rolldown/binding-linux-arm-gnueabihf@1.2.15':
+     resolution: {integrity: sha512-nIe3VugI97nGQtspPxDqA4sXMUpeiocKIP/CqpY/u/vgbT+alX+cVxu1C/oVBPKg4feNTmYovE91v4DgXvXNwQ==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+     cpu: [arm]
+     os: [linux]
+ 
+-  '@rolldown/binding-linux-arm64-gnu@1.2.14':
+-    resolution: {integrity: sha512-SD9kY8M009x/7s57Z1dgUVlP5+uYBgKQK0Tkr1WIWngrtUJmRCW1RJFMY7QDla2khXhmg2i5Io7MUjcmZNZ/KQ==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [arm64]
+-    os: [linux]
+-    libc: [glibc]
+-
+   '@rolldown/binding-linux-arm64-gnu@1.2.15':
+     resolution: {integrity: sha512-iTBjXx+B5QSvgI89lJfmqh4wTh8NabR1YZIIN3hNx4zSG0EVfVqkOvLulNpG4251pbd6/IAmZ/LefVk1Y4rPhw==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+@@ -6266,13 +6078,6 @@ packages:
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@rolldown/binding-linux-arm64-musl@1.2.14':
+-    resolution: {integrity: sha512-BJ2CL19M6uuWesMgnqJzgxoI+N+eV7b0A9O9vLV42y+gitC41fNa8KElau1tHVzuLWX5GzEuxMPhAO0tQXQMkg==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [arm64]
+-    os: [linux]
+-    libc: [musl]
+-
+   '@rolldown/binding-linux-arm64-musl@1.2.15':
+     resolution: {integrity: sha512-uN26XOnVR7rqQupG3V9oAG2EGGatWjcJHOeDOHUFCh4TBWmP2tHTFoVN13aYbwfm0aHqJAEmcwhAu6sooIjfqQ==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+@@ -6280,13 +6085,6 @@ packages:
+     os: [linux]
+     libc: [musl]
+ 
+-  '@rolldown/binding-linux-ppc64-gnu@1.2.14':
+-    resolution: {integrity: sha512-4+Kl8daPV8NDHaD7mfCcc1pRM+Qg7ab8DyMm5FG5WoZgv4h2i3KFN1CybYBNbQqmuYm7ftJLvmMI1eHYJ22S/Q==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [ppc64]
+-    os: [linux]
+-    libc: [glibc]
+-
+   '@rolldown/binding-linux-ppc64-gnu@1.2.15':
+     resolution: {integrity: sha512-9nWkcdd+H+XhaA3fQIwpHnKIrfx/PQ6rO0pivr78Og07tXlUlctBBJoEYLPfhTmCR/QxEVdn6uPjHV5SymPhdw==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+@@ -6294,13 +6092,6 @@ packages:
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@rolldown/binding-linux-s390x-gnu@1.2.14':
+-    resolution: {integrity: sha512-V/h8ePq1fKDrmtFMz6xcCN3DKvuvMRrwwD1q0PkBeeo4DpK64biaKvqWGVxqCeYKqeRk7gE7/iKPxLCn08O97A==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [s390x]
+-    os: [linux]
+-    libc: [glibc]
+-
+   '@rolldown/binding-linux-s390x-gnu@1.2.15':
+     resolution: {integrity: sha512-Ggh0ciFjLwIusLSLz7LZYEaGdxOAUJXI+Qu5JCbhPJJHEt8vP+IjRATTJheiJsdzzTYgUiHUiw3X1Ea3ZpMBdA==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+@@ -6308,13 +6099,6 @@ packages:
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@rolldown/binding-linux-x64-gnu@1.2.14':
+-    resolution: {integrity: sha512-WxalXzgrLVpKC93xfpaJ3gCXUWzeCr+FRCbDVD2mUAy4L6Vo3lNVz0epUEUpxPWJkLNYUwM4OSIikv36OJ9mLg==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [x64]
+-    os: [linux]
+-    libc: [glibc]
+-
+   '@rolldown/binding-linux-x64-gnu@1.2.15':
+     resolution: {integrity: sha512-FHg60rS6DBePAYZ9X9F67x+JObFdmgn6tupA1C/a3B+CufFmTD4mX+e8M75tCiAO3foR/6xwVBI0KQiI7sn/rw==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+@@ -6322,13 +6106,6 @@ packages:
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@rolldown/binding-linux-x64-musl@1.2.14':
+-    resolution: {integrity: sha512-3G3tnAmTpdk9jO3GQtyHXqeFD2SlecfTws/Y3M2mmj9nMBwwuLT4kur8sZKeu7ENUHSpVO3cIsm5A52LEWWwlg==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [x64]
+-    os: [linux]
+-    libc: [musl]
+-
+   '@rolldown/binding-linux-x64-musl@1.2.15':
+     resolution: {integrity: sha512-/cvV/7v5VGz/moiz0XKRj2dE8DzsKyhIu1KpOvJGPjRywg3yscON889UGvAe8zfiJLHup7VLjBduoGWi3HusWQ==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+@@ -6336,36 +6113,18 @@ packages:
+     os: [linux]
+     libc: [musl]
+ 
+-  '@rolldown/binding-openharmony-arm64@1.2.14':
+-    resolution: {integrity: sha512-qyr5XiNGxm2ytx17vvtcJ9nXn6v1gENETi503bJx3OGwZ1tSonj7BosxbMa/xeAfSl5iS9X6KjEWYXLu6v1L7Q==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [arm64]
+-    os: [openharmony]
+-
+   '@rolldown/binding-openharmony-arm64@1.2.15':
+     resolution: {integrity: sha512-MyzC5Hrv/sm+Z7TSGKP/j8001RO2xQm1zOpCNVL4j0cY/VhBZviludA2YFQ7i4lH6ZAXxQm0lcMdBzM+99mE7w==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+     cpu: [arm64]
+     os: [openharmony]
+ 
+-  '@rolldown/binding-win32-arm64-msvc@1.2.14':
+-    resolution: {integrity: sha512-oA4o5o0S2yB199YyYXDzKUv1Z56Rc+mgOjwm7Z/vJ9Z8igiDPYvoOuDyo6g7AK/ZaF09nPhDKVnGBcYHO11GXA==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [arm64]
+-    os: [win32]
+-
+   '@rolldown/binding-win32-arm64-msvc@1.2.15':
+     resolution: {integrity: sha512-+PgYiS+AH5omy6L45ZLxybasauJaj3M8buoT83D+nzPmCayXlxUV9hydhciCKVyIg0B/v0BtXPDE1uGqNwCPpg==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+     cpu: [arm64]
+     os: [win32]
+ 
+-  '@rolldown/binding-win32-x64-msvc@1.2.14':
+-    resolution: {integrity: sha512-9mE94bf2GZUaR/fUSXCMpBoWkctu421Mi0ORpm4zqfbkjKep7RxzPFa5etcGs5h+2KApoWBOA/hAJa/7saGgEQ==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    cpu: [x64]
+-    os: [win32]
+-
+   '@rolldown/binding-win32-x64-msvc@1.2.15':
+     resolution: {integrity: sha512-HFZd2QNQYn1JbIi+Hpd7H+r/lkWxcfIu28nirZ6eCn2LafuvmExMlb/P96Sfx5tf7pPArw39IdhmCF8vmV+NhQ==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+@@ -6484,7 +6243,7 @@ packages:
      resolution: {integrity: sha512-F9T+FKbtsYRKV23X8l6WW1fx7ncqsMufg+HLA4ffHf/MvZSCvPunFw576ekmY0Q03kgTAIByTKDJxnM+wn1okg==}
      engines: {node: '>=20', npm: '>=9.6.4'}
      peerDependencies:
 -      undici: ^7.0.0 || ^8.0.0
-+      undici: 8.12.3
-
++      undici: 8.12.4
+ 
    '@slack/types@3.3.0':
      resolution: {integrity: sha512-11r2kM9Zy/UlaV6OwPibZueVlyNJ5xtHEHK/iYDnPLyhQcxRtsifNAwNhJ1Lm0nszW4jrWCHThXCHCNJC/hvqg==}
-@@ -7391,6 +7403,7 @@ packages:
-   audio-decode@3.12.0:
-     resolution: {integrity: sha512-IUI5OJ82TGAwdE+WcE2guYUlvZV8vVuU4f9UMW6L6X3zc9JOt8f4/VJzSgEnzs39cxZnwl06iPZNIs3y898XKQ==}
-     engines: {node: '>=18'}
-+    deprecated: 'Deprecated: use @audio/decode (npm i @audio/decode). What changed: https://github.com/audiojs/decode/releases'
-
-   audio-type@2.8.0:
-     resolution: {integrity: sha512-11GuSvJedvhjc7/6JaCHVndKcapelof4jicOTcM6Sn6j+YyZBnd4+7YnQBEJgwAzJ5Ts4yIv8Vfdt8P7/XaNeQ==}
-@@ -8427,8 +8440,8 @@ packages:
+@@ -6498,11 +6257,6 @@ packages:
+     resolution: {integrity: sha512-Y1XfSefHIOub9762qm3ShafdlEE/Va8h3kLUeMq765fNeWeNLcOP2YUPr86H1SlyGwZTOqQ67RlBZPZ3k9Djgg==}
+     engines: {node: '>=18.0.0'}
+ 
+-  '@smithy/core@3.36.0':
+-    resolution: {integrity: sha512-3hJiwG1F5t1SoXqp/yOCmYXziyx7ZVqF63S5W6YU201e/qwVaHPex+E/3vvyY9a3ORq/b+BydeNZpP2saQ9X2g==}
+-    engines: {node: '>=18.0.0'}
+-    deprecated: Deprecated due to a bug in custom logger data redaction. See https://github.com/aws/aws-sdk-js-v3/issues/8393.
+-
+   '@smithy/core@3.38.1':
+     resolution: {integrity: sha512-U/mB2XiwTLaf+NSgLSWwJfptsMT/H8aBi0aTAA/E5e2/TagFeGCqAyhKGG0w0A9IWTkm4qYEmLoD/HB6aYfnRA==}
+     engines: {node: '>=18.0.0'}
+@@ -6535,10 +6289,6 @@ packages:
+     resolution: {integrity: sha512-Asd04MaxODN6FNY8EPTeCAM4kPNi3jDUAjZU0Y4F9rHvpLUrrUo7KLcxFgSthywFr6dZfIyDLIJda6jxmVTk5w==}
+     engines: {node: '>=18.0.0'}
+ 
+-  '@smithy/signature-v4@5.7.4':
+-    resolution: {integrity: sha512-tHy0K0VtqNd5Y7Y41h0a0Lhh0L1GzC08dTWg0F7vRJWFtTENg7IZikf3wQkanYIRdb7ngoIPMTmqgUi401fEeQ==}
+-    engines: {node: '>=18.0.0'}
+-
+   '@smithy/signature-v4@5.7.5':
+     resolution: {integrity: sha512-WPjdr5oWOk1LArpI4pavu+fSo+/evi0Re1olxGvqwuZopd4gYR1UGCi+Soyn/IjmafqbWs+ZC+3AKxJS3ZpwUg==}
+     engines: {node: '>=18.0.0'}
+@@ -8512,8 +8262,8 @@ packages:
      resolution: {integrity: sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg==}
      engines: {node: '>=12.0.0'}
-
+ 
 -  hono@4.13.13:
 -    resolution: {integrity: sha512-CQ46U0ZkAGmbT/4UxdzzGJpacP2IeKgY4a5/tOI9AABbpOMfK739wfDXmv1usCk+3RkKj1hQy4/fjhiwa2xlrA==}
 +  hono@4.13.19:
 +    resolution: {integrity: sha512-KmXvQAXwcAHV+muzbIwoJ23niEB5nMoDVr9WcRkU8mvjUECm/1+7v4Jgp7P7a+H6MLFrh+vXrGonGrGS+RQfkA==}
      engines: {node: '>=16.9.0'}
-
+ 
    hookable@6.1.2:
-@@ -9624,7 +9637,7 @@ packages:
+@@ -8929,9 +8679,6 @@ packages:
+   known-css-properties@0.30.0:
+     resolution: {integrity: sha512-VSWXYUnsPu9+WYKkfmJyLKtIvaRJi1kXUqVmBACORXZQxT5oZDsoZ2vQP+bQFDnWtpI/4eq3MLoRMjI2fnLzTQ==}
+ 
+-  koffi@3.3.3:
+-    resolution: {integrity: sha512-XWNI4eyxJJzR2MakPZzR3QeZ06JOklLbxglin0dHhx/qIQCby8lqHs9Acq4Q7CpCKnOrBSj+6b9J5y69wfr2ZA==}
+-
+   koffi@3.3.6:
+     resolution: {integrity: sha512-pPqCZg8o4laLvzxySGEju/T1Fd+eCJTVnJmcH6h1u98HFRoBQ9EokNuBSj3NxIQdzkEPRxPnHKjhBVkLeB+X0g==}
+ 
+@@ -9712,7 +9459,7 @@ packages:
        '@smithy/hash-node': '>=4.3.0 <5'
        '@smithy/signature-v4': '>=5.4.0 <6'
        google-auth-library: '>=9.15.1 <12'
 -      undici: '>=5 <9'
-+      undici: 8.12.3
++      undici: 8.12.4
        ws: ^8.21.0
        zod: ^3.25 || ^4.0
      peerDependenciesMeta:
-@@ -10734,10 +10747,6 @@ packages:
+@@ -10256,11 +10003,6 @@ packages:
+       vue-tsc:
+         optional: true
+ 
+-  rolldown@1.2.14:
+-    resolution: {integrity: sha512-eTBTTqMR6uHKLgcUqpJP8ntzDI6V4LYA8negAMBEI7gkgVvOdrx6VsvS2Ym+83KhOPdLCHWJu0w7UQFJZhHKNw==}
+-    engines: {node: ^20.19.0 || >=22.12.0}
+-    hasBin: true
+-
+   rolldown@1.2.15:
+     resolution: {integrity: sha512-6odND+fel5zVw3I4Yc2e69gvguDnX0CAAGiNDZSq4ik5WUcaLrkD2GLuog0XcODbor31hZ5ayEMgVDno+KPV5g==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+@@ -10533,14 +10275,6 @@ packages:
+   strnum@2.5.1:
+     resolution: {integrity: sha512-UM4nTLWzQiDBseVxUGxN0wJzIk0UU89Qi7pKXz9qISo+lhviJikTuikBsK/oFRlpvYHvSdz0TVoLyQ+sEpYwxA==}
+ 
+-  strtok3@10.5.0:
+-    resolution: {integrity: sha512-PgAsgIuizbZN/r4+g4UNvbVCTpJWdoIdI71kIWwKmdIH0vJ0q7ylMVGU8PWj2s9O98y4MtFWiDTIrtNukZMMgQ==}
+-    engines: {node: '>=18'}
+-
+-  strtok3@10.6.2:
+-    resolution: {integrity: sha512-BkdixFFUt7r7LsX6aGNPVyYMLjW+M1USLlKPNbZsrZEmLFh5tGqhdfckKo6xgsZIJqdDD0CZGkeCJJwNWQIKQA==}
+-    engines: {node: '>=18'}
+-
+   strtok3@10.6.3:
+     resolution: {integrity: sha512-MD8mENgyXMr2mDaDfzP3RWYDSyYQxIIou7HhCiCJiBekrsoDtUG0id3vYnjDfY9ndOEbazFXe13Qw6u/1AB8ew==}
+     engines: {node: '>=18'}
+@@ -10822,10 +10556,6 @@ packages:
    undici-types@8.9.0:
      resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
-
+ 
 -  undici@8.11.2:
 -    resolution: {integrity: sha512-u4UB2/IrKdU6lFxumHmmo1a3fCQO5tzQllRorfoRS63txhrB7xTpSn1PftwC4qEHkOaqP95fCWW4lJzwErwzhQ==}
 -    engines: {node: '>=22.19.0'}
 -
-   undici@8.12.3:
-     resolution: {integrity: sha512-+fdndUTwBP86cVjihTp21hZHo7d6oj1c/47XPA3lL8mM0XHs+C4EkcjmgRsFnFk2f/UONGDy9ItBItmXsLOQHw==}
+   undici@8.12.4:
+     resolution: {integrity: sha512-8Mx+uNKKER2bA4AdtedkqRbwUCIJFr2nJckXRe5yrDqzePqwLP7VNcctN8/XdmDSbF7mS+jJKIszlL+vbam1VA==}
      engines: {node: '>=22.19.0'}
-@@ -11102,18 +11111,22 @@ packages:
-   yuku-ast@0.19.0:
-     resolution: {integrity: sha512-PyCsiScaelhxBGzL8dyeJkLqvRZycoh78R31Vrt/WqYrm0hMFoKwIw/X7Dx5mBKLWAMlV9I9HEyBOHnj2gZVyw==}
-     engines: {node: '>=14.18.0'}
-+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
-
-   yuku-codegen@0.19.0:
-     resolution: {integrity: sha512-uymAKHjDuaP4BEpkXC/BSLz4DUEF5oArZ5AuD3888nb2miChjWSgpPdojEJxm3pjpXkgUaCRJQyNAbnMN33wHg==}
-     engines: {node: '>=14.18.0'}
-+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
-
-   yuku-core@0.19.0:
-     resolution: {integrity: sha512-kYK9e1XdfirNhkipzW0wmMcSWcVF/CWnuugodfVYRCUwvoBefweL9HzB96OiKEhsx78V5WbUxbJqlizMX869Qg==}
-     engines: {node: '>=14.18.0'}
-+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
-
-   yuku-parser@0.19.0:
-     resolution: {integrity: sha512-XrBh9ZiQK5mJVRxZBAvD6LwRyAYrK3MFtH3+onyuxFL5hFD44EC3QOmIC1FjTj6H2MMwq46/NAI+NZxLZPZgxg==}
-     engines: {node: '>=14.18.0'}
-+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
-
-   zca-js@2.2.0:
-     resolution: {integrity: sha512-pBU0T0/uadH3Neq7yMssUmE769VVuqKhL8YD1HqQQG8e6lkwueAopNu0vhJdqiJRHZdPIEomT2FxRzauOx4pgA==}
-@@ -11127,9 +11140,6 @@ packages:
-   zod@3.25.76:
-     resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
-
--  zod@4.3.6:
--    resolution: {integrity: sha512-rftlrkhHZOcjDwkGlnUtZZkvaPHCsDATp4pGpuOOMDaTdDDXF91wuVDJoWoPsKX/3YPQ5fHuF3STjcYyKr+Qhg==}
--
-   zod@4.6.7:
-     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
-
-@@ -12580,7 +12590,7 @@ snapshots:
+@@ -11510,17 +11240,9 @@ snapshots:
+ 
+   '@aws-sdk/credential-provider-cognito-identity@3.972.73':
      dependencies:
-       koffi: 3.2.1
-       vscode-jsonrpc: 8.2.1
--      zod: 4.3.6
-+      zod: 4.6.7
-     optionalDependencies:
-       '@github/copilot-sdk-darwin-arm64': 1.0.25
-       '@github/copilot-sdk-darwin-x64': 1.0.25
-@@ -12654,9 +12664,9 @@ snapshots:
+-      '@aws-sdk/nested-clients': 3.997.48
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+-  '@aws-sdk/credential-provider-env@3.972.74':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
++      '@aws-sdk/nested-clients': 3.997.54
++      '@aws-sdk/types': 3.975.0
++      '@smithy/core': 3.38.1
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+@@ -11532,16 +11254,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/credential-provider-http@3.972.76':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/fetch-http-handler': 5.8.0
+-      '@smithy/node-http-handler': 4.14.1
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/credential-provider-http@3.972.82':
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+@@ -11552,22 +11264,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/credential-provider-ini@3.973.19':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/credential-provider-env': 3.972.74
+-      '@aws-sdk/credential-provider-http': 3.972.76
+-      '@aws-sdk/credential-provider-login': 3.972.81
+-      '@aws-sdk/credential-provider-process': 3.972.74
+-      '@aws-sdk/credential-provider-sso': 3.973.18
+-      '@aws-sdk/credential-provider-web-identity': 3.972.80
+-      '@aws-sdk/nested-clients': 3.997.48
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/credential-provider-imds': 4.5.2
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/credential-provider-ini@3.973.25':
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+@@ -11584,15 +11280,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/credential-provider-login@3.972.81':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/nested-clients': 3.997.48
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/credential-provider-login@3.972.87':
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+@@ -11616,14 +11303,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/credential-provider-process@3.972.74':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/credential-provider-process@3.972.80':
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+@@ -11632,16 +11311,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/credential-provider-sso@3.973.18':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/nested-clients': 3.997.48
+-      '@aws-sdk/token-providers': 3.1150.0
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/credential-provider-sso@3.973.24':
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+@@ -11652,15 +11321,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/credential-provider-web-identity@3.972.80':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/nested-clients': 3.997.48
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/credential-provider-web-identity@3.972.86':
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+@@ -11674,17 +11334,17 @@ snapshots:
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+       '@aws-sdk/credential-provider-cognito-identity': 3.972.73
+-      '@aws-sdk/credential-provider-env': 3.972.74
+-      '@aws-sdk/credential-provider-http': 3.972.76
+-      '@aws-sdk/credential-provider-ini': 3.973.19
+-      '@aws-sdk/credential-provider-login': 3.972.81
++      '@aws-sdk/credential-provider-env': 3.972.80
++      '@aws-sdk/credential-provider-http': 3.972.82
++      '@aws-sdk/credential-provider-ini': 3.973.25
++      '@aws-sdk/credential-provider-login': 3.972.87
+       '@aws-sdk/credential-provider-node': 3.972.92
+-      '@aws-sdk/credential-provider-process': 3.972.74
+-      '@aws-sdk/credential-provider-sso': 3.973.18
+-      '@aws-sdk/credential-provider-web-identity': 3.972.80
+-      '@aws-sdk/nested-clients': 3.997.48
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
++      '@aws-sdk/credential-provider-process': 3.972.80
++      '@aws-sdk/credential-provider-sso': 3.973.24
++      '@aws-sdk/credential-provider-web-identity': 3.972.86
++      '@aws-sdk/nested-clients': 3.997.54
++      '@aws-sdk/types': 3.975.0
++      '@smithy/core': 3.38.1
+       '@smithy/credential-provider-imds': 4.5.2
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+@@ -11722,17 +11382,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/nested-clients@3.997.48':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/signature-v4-multi-region': 3.996.48
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/fetch-http-handler': 5.8.0
+-      '@smithy/node-http-handler': 4.14.1
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/nested-clients@3.997.54':
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+@@ -11753,13 +11402,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/signature-v4-multi-region@3.996.48':
+-    dependencies:
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/signature-v4': 5.7.4
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/signature-v4-multi-region@3.996.51':
+     dependencies:
+       '@aws-sdk/types': 3.975.0
+@@ -11767,15 +11409,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/token-providers@3.1150.0':
+-    dependencies:
+-      '@aws-sdk/core': 3.979.1
+-      '@aws-sdk/nested-clients': 3.997.48
+-      '@aws-sdk/types': 3.974.6
+-      '@smithy/core': 3.36.0
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/token-providers@3.1161.0':
+     dependencies:
+       '@aws-sdk/core': 3.979.1
+@@ -11785,11 +11418,6 @@ snapshots:
+       '@smithy/types': 4.19.0
+       tslib: 2.8.1
+ 
+-  '@aws-sdk/types@3.974.6':
+-    dependencies:
+-      '@smithy/types': 4.19.0
+-      tslib: 2.8.1
+-
+   '@aws-sdk/types@3.975.0':
+     dependencies:
+       '@smithy/types': 4.19.0
+@@ -11814,7 +11442,7 @@ snapshots:
+       '@smithy/invalid-dependency': 4.5.2
+       '@smithy/node-config-provider': 4.6.2
+       '@smithy/protocol-http': 5.6.2
+-      '@smithy/signature-v4': 5.7.4
++      '@smithy/signature-v4': 5.7.5
+       '@smithy/types': 4.19.0
+ 
+   '@aws/lambda-invoke-store@0.3.0': {}
+@@ -12737,9 +12365,9 @@ snapshots:
      transitivePeerDependencies:
        - supports-color
-
+ 
 -  '@hono/node-server@2.1.5(hono@4.13.13)':
 +  '@hono/node-server@2.1.11(hono@4.13.19)':
      dependencies:
 -      hono: 4.13.13
 +      hono: 4.13.19
-
+ 
    '@huggingface/tokenizers@0.2.0': {}
-
-@@ -13165,13 +13175,13 @@ snapshots:
-
+ 
+@@ -12797,123 +12425,63 @@ snapshots:
+ 
+   '@keyv/serialize@1.1.1': {}
+ 
+-  '@koromix/koffi-android-arm64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-android-arm64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-android-x64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-android-x64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-darwin-arm64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-darwin-arm64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-darwin-x64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-darwin-x64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-freebsd-arm64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-freebsd-arm64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-freebsd-ia32@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-freebsd-ia32@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-freebsd-x64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-freebsd-x64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-linux-arm64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-linux-arm64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-linux-arm@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-linux-arm@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-linux-ia32@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-linux-ia32@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-linux-loong64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-linux-loong64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-linux-ppc64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-linux-ppc64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-linux-riscv64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-linux-riscv64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-linux-x64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-linux-x64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-openbsd-arm64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-openbsd-arm64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-openbsd-ia32@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-openbsd-ia32@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-openbsd-x64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-openbsd-x64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-win32-arm64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-win32-arm64@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-win32-ia32@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-win32-ia32@3.3.6':
+     optional: true
+ 
+-  '@koromix/koffi-win32-x64@3.3.3':
+-    optional: true
+-
+   '@koromix/koffi-win32-x64@3.3.6':
+     optional: true
+ 
+@@ -13140,7 +12708,7 @@ snapshots:
+ 
+   '@microsoft/mxc-sdk@0.9.0':
+     dependencies:
+-      koffi: 3.3.3
++      koffi: 3.3.6
+       node-pty: 1.2.0-beta.15
+       semver: 7.8.5
+ 
+@@ -13254,13 +12822,13 @@ snapshots:
+ 
    '@modelcontextprotocol/node@2.1.2(@modelcontextprotocol/server@2.4.0)':
      dependencies:
 -      '@hono/node-server': 2.1.5(hono@4.13.13)
@@ -970,7 +1789,7 @@ index feb9d6a..baa4195 100644
        '@modelcontextprotocol/server': 2.4.0
 -      hono: 4.13.13
 +      hono: 4.13.19
-
+ 
    '@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7)':
      dependencies:
 -      '@hono/node-server': 2.1.5(hono@4.13.13)
@@ -978,7 +1797,7 @@ index feb9d6a..baa4195 100644
        ajv: 8.20.0
        ajv-formats: 3.0.1(ajv@8.20.0)
        content-type: 1.0.5
-@@ -13181,7 +13191,7 @@ snapshots:
+@@ -13270,7 +12838,7 @@ snapshots:
        eventsource-parser: 3.1.1
        express: 5.3.0(supports-color@10.2.2)
        express-rate-limit: 8.7.1(express@5.3.0(supports-color@10.2.2))(supports-color@10.2.2)
@@ -987,58 +1806,323 @@ index feb9d6a..baa4195 100644
        jose: 6.2.14
        json-schema-typed: 8.0.2
        pkce-challenge: 5.0.1
-@@ -16511,7 +16521,7 @@ snapshots:
-
+@@ -13874,8 +13442,6 @@ snapshots:
+ 
+   '@opentelemetry/semantic-conventions@1.44.0': {}
+ 
+-  '@oxc-project/types@0.154.0': {}
+-
+   '@oxc-project/types@0.155.0': {}
+ 
+   '@oxfmt/binding-android-arm-eabi@0.74.0':
+@@ -14239,93 +13805,48 @@ snapshots:
+       '@resvg/resvg-js-win32-ia32-msvc': 2.6.2
+       '@resvg/resvg-js-win32-x64-msvc': 2.6.2
+ 
+-  '@rolldown/binding-android-arm-eabi@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-android-arm-eabi@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-android-arm64@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-android-arm64@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-darwin-arm64@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-darwin-arm64@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-darwin-x64@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-darwin-x64@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-freebsd-x64@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-freebsd-x64@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-linux-arm-gnueabihf@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-linux-arm-gnueabihf@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-linux-arm64-gnu@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-linux-arm64-gnu@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-linux-arm64-musl@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-linux-arm64-musl@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-linux-ppc64-gnu@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-linux-ppc64-gnu@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-linux-s390x-gnu@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-linux-s390x-gnu@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-linux-x64-gnu@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-linux-x64-gnu@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-linux-x64-musl@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-linux-x64-musl@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-openharmony-arm64@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-openharmony-arm64@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-win32-arm64-msvc@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-win32-arm64-msvc@1.2.15':
+     optional: true
+ 
+-  '@rolldown/binding-win32-x64-msvc@1.2.14':
+-    optional: true
+-
+   '@rolldown/binding-win32-x64-msvc@1.2.15':
+     optional: true
+ 
+@@ -14492,12 +14013,7 @@ snapshots:
+ 
+   '@smithy/config-resolver@4.7.2':
+     dependencies:
+-      '@smithy/core': 3.36.0
+-      tslib: 2.8.1
+-
+-  '@smithy/core@3.36.0':
+-    dependencies:
+-      '@smithy/types': 4.19.0
++      '@smithy/core': 3.38.1
+       tslib: 2.8.1
+ 
+   '@smithy/core@3.38.1':
+@@ -14519,17 +14035,17 @@ snapshots:
+ 
+   '@smithy/hash-node@4.5.2':
+     dependencies:
+-      '@smithy/core': 3.36.0
++      '@smithy/core': 3.38.1
+       tslib: 2.8.1
+ 
+   '@smithy/invalid-dependency@4.5.2':
+     dependencies:
+-      '@smithy/core': 3.36.0
++      '@smithy/core': 3.38.1
+       tslib: 2.8.1
+ 
+   '@smithy/node-config-provider@4.6.2':
+     dependencies:
+-      '@smithy/core': 3.36.0
++      '@smithy/core': 3.38.1
+       tslib: 2.8.1
+ 
+   '@smithy/node-http-handler@4.14.1':
+@@ -14540,13 +14056,7 @@ snapshots:
+ 
+   '@smithy/protocol-http@5.6.2':
+     dependencies:
+-      '@smithy/core': 3.36.0
+-      tslib: 2.8.1
+-
+-  '@smithy/signature-v4@5.7.4':
+-    dependencies:
+-      '@smithy/core': 3.36.0
+-      '@smithy/types': 4.19.0
++      '@smithy/core': 3.38.1
+       tslib: 2.8.1
+ 
+   '@smithy/signature-v4@5.7.5':
+@@ -16644,7 +16154,7 @@ snapshots:
+ 
    highlight.js@11.12.0: {}
-
+ 
 -  hono@4.13.13: {}
 +  hono@4.13.19: {}
-
+ 
    hookable@6.1.2: {}
-
-@@ -17162,7 +17172,7 @@ snapshots:
-       nodemailer: 10.1.0
+ 
+@@ -17058,29 +16568,6 @@ snapshots:
+ 
+   known-css-properties@0.30.0: {}
+ 
+-  koffi@3.3.3:
+-    optionalDependencies:
+-      '@koromix/koffi-android-arm64': 3.3.3
+-      '@koromix/koffi-android-x64': 3.3.3
+-      '@koromix/koffi-darwin-arm64': 3.3.3
+-      '@koromix/koffi-darwin-x64': 3.3.3
+-      '@koromix/koffi-freebsd-arm64': 3.3.3
+-      '@koromix/koffi-freebsd-ia32': 3.3.3
+-      '@koromix/koffi-freebsd-x64': 3.3.3
+-      '@koromix/koffi-linux-arm': 3.3.3
+-      '@koromix/koffi-linux-arm64': 3.3.3
+-      '@koromix/koffi-linux-ia32': 3.3.3
+-      '@koromix/koffi-linux-loong64': 3.3.3
+-      '@koromix/koffi-linux-ppc64': 3.3.3
+-      '@koromix/koffi-linux-riscv64': 3.3.3
+-      '@koromix/koffi-linux-x64': 3.3.3
+-      '@koromix/koffi-openbsd-arm64': 3.3.3
+-      '@koromix/koffi-openbsd-ia32': 3.3.3
+-      '@koromix/koffi-openbsd-x64': 3.3.3
+-      '@koromix/koffi-win32-arm64': 3.3.3
+-      '@koromix/koffi-win32-ia32': 3.3.3
+-      '@koromix/koffi-win32-x64': 3.3.3
+-
+   koffi@3.3.6:
+     optionalDependencies:
+       '@koromix/koffi-android-arm64': 3.3.6
+@@ -17299,7 +16786,7 @@ snapshots:
+       nodemailer: 10.1.4
        punycode.js: 2.3.1
        tldts: 7.4.18
 -      undici: 8.11.2
-+      undici: 8.12.3
-
++      undici: 8.12.4
+ 
    mailparser@3.14.1:
      dependencies:
-@@ -19050,8 +19060,6 @@ snapshots:
-
+@@ -17845,7 +17332,7 @@ snapshots:
+       debug: 4.4.3(supports-color@10.2.2)
+       file-type: 22.3.0(supports-color@10.2.2)
+       media-typer: 2.0.0
+-      strtok3: 10.5.0
++      strtok3: 10.6.3
+       token-types: 6.1.2
+       uint8array-extras: 1.6.0
+       win-guid: 0.2.1
+@@ -17860,7 +17347,7 @@ snapshots:
+       debug: 4.4.3(supports-color@10.2.2)
+       file-type: 22.3.0(supports-color@10.2.2)
+       media-typer: 2.0.0
+-      strtok3: 10.6.2
++      strtok3: 10.6.3
+       token-types: 6.1.2
+       uint8array-extras: 1.6.0
+       win-guid: 0.2.1
+@@ -18002,11 +17489,11 @@ snapshots:
+       - encoding
+     optional: true
+ 
+-  openai@7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7):
++  openai@7.47.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.12.4)(ws@8.22.0)(zod@4.6.7):
+     optionalDependencies:
+       '@aws-sdk/credential-provider-node': 3.972.92
+       '@smithy/hash-node': 4.5.2
+-      '@smithy/signature-v4': 5.7.4
++      '@smithy/signature-v4': 5.7.5
+       google-auth-library: 10.9.1(supports-color@10.2.2)
+       undici: 8.12.4
+       ws: 8.22.0
+@@ -18540,27 +18027,6 @@ snapshots:
+     transitivePeerDependencies:
+       - oxc-resolver
+ 
+-  rolldown@1.2.14:
+-    dependencies:
+-      '@oxc-project/types': 0.154.0
+-      '@rolldown/pluginutils': 1.0.1
+-    optionalDependencies:
+-      '@rolldown/binding-android-arm-eabi': 1.2.14
+-      '@rolldown/binding-android-arm64': 1.2.14
+-      '@rolldown/binding-darwin-arm64': 1.2.14
+-      '@rolldown/binding-darwin-x64': 1.2.14
+-      '@rolldown/binding-freebsd-x64': 1.2.14
+-      '@rolldown/binding-linux-arm-gnueabihf': 1.2.14
+-      '@rolldown/binding-linux-arm64-gnu': 1.2.14
+-      '@rolldown/binding-linux-arm64-musl': 1.2.14
+-      '@rolldown/binding-linux-ppc64-gnu': 1.2.14
+-      '@rolldown/binding-linux-s390x-gnu': 1.2.14
+-      '@rolldown/binding-linux-x64-gnu': 1.2.14
+-      '@rolldown/binding-linux-x64-musl': 1.2.14
+-      '@rolldown/binding-openharmony-arm64': 1.2.14
+-      '@rolldown/binding-win32-arm64-msvc': 1.2.14
+-      '@rolldown/binding-win32-x64-msvc': 1.2.14
+-
+   rolldown@1.2.15:
+     dependencies:
+       '@oxc-project/types': 0.155.0
+@@ -18881,14 +18347,6 @@ snapshots:
+     dependencies:
+       anynum: 1.0.1
+ 
+-  strtok3@10.5.0:
+-    dependencies:
+-      '@tokenizer/token': 0.3.0
+-
+-  strtok3@10.6.2:
+-    dependencies:
+-      '@tokenizer/token': 0.3.0
+-
+   strtok3@10.6.3:
+     dependencies:
+       '@tokenizer/token': 0.3.0
+@@ -19187,8 +18645,6 @@ snapshots:
+ 
    undici-types@8.9.0: {}
-
+ 
 -  undici@8.11.2: {}
 -
-   undici@8.12.3: {}
-
+   undici@8.12.4: {}
+ 
    unhomoglyph@1.0.6: {}
-@@ -19393,8 +19401,6 @@ snapshots:
-
-   zod@3.25.76: {}
-
--  zod@4.3.6: {}
--
-   zod@4.6.7: {}
-
-   zwitch@2.0.4: {}
+@@ -19238,7 +18694,7 @@ snapshots:
+ 
+   unrun@0.3.1:
+     dependencies:
+-      rolldown: 1.2.14
++      rolldown: 1.2.15
+ 
+   update-browserslist-db@1.3.4(browserslist@4.29.3):
+     dependencies:
+@@ -19277,7 +18733,7 @@ snapshots:
+       lightningcss: 1.33.0
+       picomatch: 4.0.7
+       postcss: 8.5.32
+-      rolldown: 1.2.14
++      rolldown: 1.2.15
+       tinyglobby: 0.2.17(patch_hash=80f03d093d02b02b01bb368d96c6f8fc70b768c4c2a226f8bb1c1cd1a1cd63d7)
+     optionalDependencies:
+       '@types/node': 26.6.6
 diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
-index 7e43293..20caf8e 100644
+index 0e1f668..56ece85 100644
 --- a/pnpm-workspace.yaml
 +++ b/pnpm-workspace.yaml
-@@ -48,6 +48,10 @@ verifyDepsBeforeRun: false
+@@ -50,6 +50,8 @@ verifyDepsBeforeRun: false
  blockExoticSubdeps: true
-
+ 
  overrides:
-+  # GHSA-4w7w-5xrc-9h26 and related advisories: undici <8.12.2 (mailauth pins 8.11.2).
-+  "undici@>=8.0.0 <8.12.3": 8.12.3
-+  # GHSA-mrhx-c7xc-m3w5: zod <4.6.6 (Copilot SDK pins its own exact Zod).
-+  "@github/copilot-sdk@1.0.25>zod": 4.6.7
++  # GHSA-4w7w-5xrc-9h26: mailauth pins Undici 8.11.2; use the current fixed 8.12.4 release.
++  "undici@>=8.0.0 <8.12.5": 8.12.4
+   # Azure Identity already resolves MSAL 7.1.2; move only the remaining Teams credential edge.
+   "@microsoft/teams.apps@2.1.1>@azure/msal-node": 7.1.2
    # Memory LanceDB supplies vectors; WhatsApp prepares thumbnails with Rastermill.
-   "@lancedb/lancedb>@huggingface/transformers": "-"
-   "baileys>sharp": "-"
-@@ -65,7 +69,10 @@ overrides:
+@@ -69,7 +71,10 @@ overrides:
    "@aws-sdk/core": 3.979.1
    "@aws-sdk/credential-provider-node": 3.972.92
    "@aws-sdk/xml-builder": 3.972.42
@@ -1093,124 +2177,13 @@ index 80675fa..2e90ae4 100644
      linkInstalledPackageDirectory(canonical, target);
    }
  }
-diff --git a/src/cli/plugins-cli.install-multiple.test.ts b/src/cli/plugins-cli.install-multiple.test.ts
-new file mode 100644
-index 0000000..c789bd3
---- /dev/null
-+++ b/src/cli/plugins-cli.install-multiple.test.ts
-@@ -0,0 +1,105 @@
-+import path from "node:path";
-+import { expectDefined } from "@openclaw/normalization-core";
-+import { beforeEach, describe, expect, it } from "vitest";
-+import { resolveStateDir } from "../config/paths.js";
-+import {
-+  configWriteMock,
-+  installPluginFromNpmSpecMock,
-+  readConfigFileSnapshotForWriteMock,
-+  resetPluginsCliTestState,
-+  restorePersistedInstalledPluginIndexIfCurrentMock,
-+  runPluginsCommand,
-+  writePersistedInstalledPluginIndexInstallRecordsWithLeaseMock,
-+} from "./plugins-cli-test-helpers.js";
-+
-+function npmSpec(request: unknown): string {
-+  if (
-+    !request ||
-+    typeof request !== "object" ||
-+    !("spec" in request) ||
-+    typeof request.spec !== "string"
-+  ) {
-+    throw new Error("Expected an npm installation request");
-+  }
-+  return request.spec;
-+}
-+
-+describe("plugins install multiple sources", () => {
-+  beforeEach(() => {
-+    resetPluginsCliTestState();
-+    installPluginFromNpmSpecMock.mockImplementation(async (request: unknown) => {
-+      const pluginId = npmSpec(request).replace(/^npm:/, "");
-+      return {
-+        ok: true,
-+        pluginId,
-+        targetDir: path.join(resolveStateDir(), "extensions", pluginId),
-+        version: "1.2.3",
-+        npmResolution: { packageName: pluginId, resolvedVersion: "1.2.3" },
-+      };
-+    });
-+  });
-+
-+  const install = (...sources: string[]) =>
-+    runPluginsCommand([
-+      "plugins",
-+      "install",
-+      ...sources,
-+      "--force",
-+      "--accept-capabilities",
-+      "--no-enable",
-+    ]);
-+
-+  it("commits sources in order with fresh configuration and install records", async () => {
-+    await install("npm:alpha", "npm:beta");
-+
-+    expect(installPluginFromNpmSpecMock.mock.calls.map(([request]) => npmSpec(request))).toEqual([
-+      "alpha",
-+      "beta",
-+    ]);
-+    // Each source reads once before its lease and again for the persistent apply.
-+    expect(readConfigFileSnapshotForWriteMock).toHaveBeenCalledTimes(4);
-+    expect(configWriteMock).toHaveBeenCalledTimes(2);
-+    const commits = writePersistedInstalledPluginIndexInstallRecordsWithLeaseMock.mock.calls;
-+    expect(commits).toHaveLength(2);
-+    const firstCommit = expectDefined(commits[0], "first installation commit");
-+    const secondCommit = expectDefined(commits[1], "second installation commit");
-+    expect(Object.keys(firstCommit[0])).toEqual(["alpha"]);
-+    expect(Object.keys(secondCommit[0])).toEqual(["alpha", "beta"]);
-+    expect(secondCommit[0]).toMatchObject({
-+      alpha: { version: "1.2.3" },
-+      beta: { version: "1.2.3" },
-+    });
-+  });
-+
-+  it("stops at a failure and preserves an earlier successful commit", async () => {
-+    installPluginFromNpmSpecMock.mockResolvedValueOnce({
-+      ok: true,
-+      pluginId: "alpha",
-+      targetDir: path.join(resolveStateDir(), "extensions", "alpha"),
-+      version: "1.2.3",
-+    });
-+    installPluginFromNpmSpecMock.mockResolvedValueOnce({
-+      ok: false,
-+      error: "plugin blocked by security policy",
-+      code: "security_scan_blocked",
-+    });
-+
-+    await expect(install("npm:alpha", "npm:beta", "npm:gamma")).rejects.toThrow("__exit__:1");
-+
-+    expect(installPluginFromNpmSpecMock.mock.calls.map(([request]) => npmSpec(request))).toEqual([
-+      "alpha",
-+      "beta",
-+    ]);
-+    expect(configWriteMock).toHaveBeenCalledTimes(1);
-+    expect(
-+      expectDefined(
-+        writePersistedInstalledPluginIndexInstallRecordsWithLeaseMock.mock.calls[0],
-+        "successful installation commit",
-+      )[0],
-+    ).toMatchObject({
-+      alpha: { version: "1.2.3" },
-+    });
-+    expect(writePersistedInstalledPluginIndexInstallRecordsWithLeaseMock).toHaveBeenCalledTimes(1);
-+    expect(restorePersistedInstalledPluginIndexIfCurrentMock).not.toHaveBeenCalled();
-+  });
-+});
 diff --git a/src/cli/plugins-cli.runtime.ts b/src/cli/plugins-cli.runtime.ts
 index dd5b7b4..15a6693 100644
 --- a/src/cli/plugins-cli.runtime.ts
 +++ b/src/cli/plugins-cli.runtime.ts
 @@ -140,15 +140,15 @@ async function runPluginPolicyCommand(
  }
-
+ 
  export async function runPluginsInstallAction(
 -  raw: string,
 +  sources: string[],
@@ -1252,7 +2225,7 @@ index 40127df..71f454b 100644
 @@ -62,6 +62,19 @@ import { runWithLocalPluginState } from "./plugins-local-state.js";
  const DEPRECATED_DANGEROUS_FORCE_UNSAFE_INSTALL_WARNING =
    "--dangerously-force-unsafe-install is deprecated and no longer affects plugin installs because built-in install-time dangerous-code scanning has been removed. Configure security.installPolicy for operator-owned install decisions.";
-
+ 
 +/**
 + * Install sources in order. Each source keeps its own fresh config read, lifecycle
 + * lease, and persistence transaction; the first failure stops the batch.
@@ -1276,7 +2249,7 @@ index 923935f..448992a 100644
 @@ -80,6 +80,63 @@ it.each(["include", "invalid", "doctor"] as const)(
      }),
  );
-
+ 
 +it.each(["valid", "missing hash", "missing target"] as const)(
 +  "persists an authored include through a directory alias (%s)",
 +  async (identity) => {
@@ -1361,7 +2334,7 @@ index 16c2c37..f8f7527 100644
 @@ -19,14 +19,68 @@ type RetentionOptions = {
    now?: number;
  };
-
+ 
 +type StandaloneDoctorCaptureFacts = { createdAt: number; raw: string; dev: number; ino: number };
 +
 +/** Sealed, unassociated standalone original facts; undefined means the capture is protected. */
@@ -1591,177 +2564,19 @@ index a834f8c..36d5035 100644
    };
    applyNpmFreshnessBypassEnv(installEnv, new Date(), options);
    applyPosixNpmScriptShellEnv(installEnv);
-diff --git a/src/infra/sqlite-snapshot-prefetch.test.ts b/src/infra/sqlite-snapshot-prefetch.test.ts
-new file mode 100644
-index 0000000..5326c23
---- /dev/null
-+++ b/src/infra/sqlite-snapshot-prefetch.test.ts
-@@ -0,0 +1,129 @@
-+import path from "node:path";
-+import { DatabaseSync } from "node:sqlite";
-+import { afterEach, describe, expect, it, vi } from "vitest";
-+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-+
-+const events: string[] = [];
-+
-+vi.mock("./sqlite-integrity.js", async (importOriginal) => {
-+  const actual = await importOriginal<typeof import("./sqlite-integrity.js")>();
-+  return {
-+    ...actual,
-+    assertSqliteIntegrity: vi.fn((...args: Parameters<typeof actual.assertSqliteIntegrity>) => {
-+      events.push(`integrity:${args[1]}`);
-+      return actual.assertSqliteIntegrity(...args);
-+    }),
-+  };
-+});
-+
-+vi.mock("./sqlite-snapshot-file.js", async (importOriginal) => {
-+  const actual = await importOriginal<typeof import("./sqlite-snapshot-file.js")>();
-+  return {
-+    ...actual,
-+    hashPublishedFileSync: vi.fn((...args: Parameters<typeof actual.hashPublishedFileSync>) => {
-+      events.push(`prehash:${args[0]}`);
-+      return actual.hashPublishedFileSync(...args);
-+    }),
-+  };
-+});
-+
-+const { createVerifiedSqliteSnapshot } = await import("./sqlite-snapshot.js");
-+
-+const directories = useAutoCleanupTempDirTracker(afterEach);
-+
-+function createFixture() {
-+  const root = directories.make("openclaw-snapshot-prefetch-");
-+  const sourcePath = path.join(root, "source.sqlite");
-+  const targetPath = path.join(root, "target.sqlite");
-+  const database = new DatabaseSync(sourcePath);
-+  database.exec(
-+    "CREATE TABLE records (value TEXT NOT NULL); INSERT INTO records VALUES ('source');",
-+  );
-+  database.close();
-+  return { root, sourcePath, targetPath };
-+}
-+
-+const privateAcquisition = (root: string) => ({
-+  mode: "isolated-process" as const,
-+  stagingRoot: root,
-+  preserveSourceArtifacts: true,
-+});
-+
-+afterEach(() => {
-+  events.length = 0;
-+});
-+
-+describe("private snapshot prefetch", () => {
-+  it("reads the selected private image before its first integrity check", async () => {
-+    const fixture = createFixture();
-+
-+    await createVerifiedSqliteSnapshot({
-+      sourcePath: fixture.sourcePath,
-+      targetPath: fixture.targetPath,
-+      sourceAcquisition: privateAcquisition(fixture.root),
-+    });
-+
-+    const first = events.findIndex((event) => event.startsWith("prehash:"));
-+    expect(first).toBeGreaterThanOrEqual(0);
-+    expect(events[first]).not.toBe(`prehash:${fixture.sourcePath}`);
-+    expect(events[first + 1]).toBe(`integrity:${fixture.sourcePath}`);
-+    expect(events.indexOf(`integrity:${fixture.sourcePath}`)).toBe(first + 1);
-+  });
-+
-+  it("never prefetches a live source path", async () => {
-+    const fixture = createFixture();
-+
-+    await createVerifiedSqliteSnapshot(fixture);
-+
-+    expect(events).not.toContain(`prehash:${fixture.sourcePath}`);
-+    expect(events.filter((event) => event.startsWith("integrity:"))).toEqual([
-+      `integrity:${fixture.sourcePath}`,
-+      `integrity:${fixture.targetPath}`,
-+    ]);
-+  });
-+
-+  it("fails before integrity when private-image prefetch detects an early mutation", async () => {
-+    const fixture = createFixture();
-+    const snapshotFile = await import("./sqlite-snapshot-file.js");
-+    const prehash = vi.mocked(snapshotFile.hashPublishedFileSync);
-+    prehash.mockImplementationOnce((pathname) => {
-+      events.push(`prehash:${pathname}`);
-+      throw new Error("private image changed while prefetching");
-+    });
-+
-+    await expect(
-+      createVerifiedSqliteSnapshot({
-+        sourcePath: fixture.sourcePath,
-+        targetPath: fixture.targetPath,
-+        sourceAcquisition: privateAcquisition(fixture.root),
-+      }),
-+    ).rejects.toThrow("private image changed while prefetching");
-+    expect(events.filter((event) => event.startsWith("integrity:"))).toEqual([]);
-+  });
-+
-+  it("retains fresh transform content and both validation boundaries", async () => {
-+    const fixture = createFixture();
-+    const validation: string[] = [];
-+
-+    await createVerifiedSqliteSnapshot({
-+      sourcePath: fixture.sourcePath,
-+      targetPath: fixture.targetPath,
-+      sourceAcquisition: privateAcquisition(fixture.root),
-+      transform: (database) => {
-+        database.exec("DELETE FROM records; INSERT INTO records VALUES ('transformed');");
-+      },
-+      validate: (database, label) => {
-+        const value = database.prepare("SELECT value FROM records").get()?.value;
-+        if (typeof value !== "string") {
-+          throw new Error("Expected a snapshot record containing a string");
-+        }
-+        validation.push(`${label}:${value}`);
-+      },
-+    });
-+
-+    expect(validation).toEqual([
-+      `${fixture.sourcePath}:source`,
-+      `${fixture.targetPath}:transformed`,
-+    ]);
-+  });
-+});
-diff --git a/src/infra/sqlite-snapshot-prefetch.ts b/src/infra/sqlite-snapshot-prefetch.ts
-new file mode 100644
-index 0000000..b0226f3
---- /dev/null
-+++ b/src/infra/sqlite-snapshot-prefetch.ts
-@@ -0,0 +1,17 @@
-+import fs from "node:fs";
-+import path from "node:path";
-+import { hashPublishedFileSync } from "./sqlite-snapshot-file.js";
-+
-+/**
-+ * Warm only a private image selected by the snapshot source owner before a full
-+ * integrity scan: one sequential, bounded-buffer pass over the main file. Never
-+ * prefetch a live source path. The digest grants no admission; the later SQLite
-+ * integrity checks and publication content hash remain authoritative.
-+ */
-+export function prefetchPrivateSqliteImage(imagePath: string, liveSourcePath: string): void {
-+  if (path.resolve(imagePath) === path.resolve(liveSourcePath)) {
-+    return;
-+  }
-+  // Identity is pinned for the read; a mutation while reading fails before integrity.
-+  hashPublishedFileSync(imagePath, fs.lstatSync(imagePath, { bigint: true }));
-+}
 diff --git a/src/infra/sqlite-snapshot.ts b/src/infra/sqlite-snapshot.ts
-index 36e898b..3eaa53a 100644
+index 2498d2b..be4b16f 100644
 --- a/src/infra/sqlite-snapshot.ts
 +++ b/src/infra/sqlite-snapshot.ts
-@@ -40,6 +40,7 @@ import {
-   sameFileStatFingerprint,
-   type SqliteFileContent,
- } from "./sqlite-snapshot-file.js";
+@@ -44,6 +44,7 @@ import {
+   assertTargetAbsent,
+   assertSynchronousCallbackResult,
+ } from "./sqlite-snapshot-preconditions.js";
 +import { prefetchPrivateSqliteImage } from "./sqlite-snapshot-prefetch.js";
  import { removePublicationStagingDirectory } from "./sqlite-snapshot-publication-cleanup.js";
  import {
    prepareSqliteReadOnlyLocation,
-@@ -651,6 +652,7 @@ async function verifyAndPublishSqliteSnapshot(
+@@ -633,6 +634,7 @@ async function verifyAndPublishSqliteSnapshot(
              // Only a no-rewrite, no-callback image can defer to publication's check.
              // Compaction and transforms must always verify the raw acquired pages.
              if (autoVacuum !== 0 && autoVacuum !== 2) {
@@ -1769,67 +2584,11 @@ index 36e898b..3eaa53a 100644
                options.onStage?.("source-integrity", "start", sourceBytes);
                const { staleFts } = assertSqliteIntegrity(
                  source,
-diff --git a/src/infra/update-database-backup.staging.test.ts b/src/infra/update-database-backup.staging.test.ts
-new file mode 100644
-index 0000000..151765f
---- /dev/null
-+++ b/src/infra/update-database-backup.staging.test.ts
-@@ -0,0 +1,50 @@
-+import fs from "node:fs/promises";
-+import path from "node:path";
-+import { DatabaseSync } from "node:sqlite";
-+import { afterEach, expect, it, vi } from "vitest";
-+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
-+import * as inspection from "./update-candidate-state.inspection.js";
-+import { createUpdateDatabaseBackup } from "./update-database-backup.js";
-+
-+const dirs = useAutoCleanupTempDirTracker(afterEach);
-+afterEach(() => {
-+  vi.restoreAllMocks();
-+  closeOpenClawStateDatabaseForTest();
-+});
-+
-+it("keeps worker scratch on the private staging owner instead of durable backup output", async () => {
-+  const root = await fs.realpath(dirs.make("update-database-backup-staging-"));
-+  const stateDir = path.join(root, "state");
-+  const shared = path.join(stateDir, "state", "openclaw.sqlite");
-+  await fs.mkdir(path.dirname(shared), { recursive: true, mode: 0o700 });
-+  {
-+    using db = new DatabaseSync(shared);
-+    db.exec(
-+      "PRAGMA user_version=17; CREATE TABLE payload(value TEXT); INSERT INTO payload(rowid,value) VALUES(42,'retained'); CREATE TABLE agent_databases(path TEXT);",
-+    );
-+  }
-+  const cacheRoot = path.join(root, "cache");
-+  const env = { HOME: root, XDG_CACHE_HOME: cacheRoot, OPENCLAW_STATE_DIR: stateDir };
-+  const backupRoot = path.join(root, "durable", "package");
-+  await fs.mkdir(path.dirname(backupRoot), { recursive: true, mode: 0o700 });
-+  const backupDirectory = `${backupRoot}.databases`;
-+  const worker = vi.spyOn(inspection, "runUpdateStateInspectionWorker");
-+
-+  const backup = await createUpdateDatabaseBackup({ backupRoot, stateDir, config: {}, env });
-+
-+  const stagingRoots = worker.mock.calls.map(([params]) => params.stagingRoot);
-+  expect(stagingRoots.length).toBeGreaterThan(0);
-+  for (const stagingRoot of stagingRoots) {
-+    expect(stagingRoot.startsWith(`${cacheRoot}${path.sep}`)).toBe(true);
-+    expect(stagingRoot.startsWith(backupDirectory)).toBe(false);
-+    // Disposable reader scratch is retired once the backup operation ends.
-+    await expect(fs.lstat(stagingRoot)).rejects.toMatchObject({ code: "ENOENT" });
-+  }
-+  // Verified output and its directory stay on the durable backup volume.
-+  expect(backup.databases.map((database) => database.path)).toContain(shared);
-+  for (const database of backup.databases) {
-+    expect(database.snapshotPath.startsWith(`${backupDirectory}${path.sep}`)).toBe(true);
-+    await expect(fs.lstat(database.snapshotPath)).resolves.toBeDefined();
-+  }
-+});
 diff --git a/src/infra/update-database-backup.ts b/src/infra/update-database-backup.ts
-index 6d2ce6a..7aaab7e 100644
+index 6e031bd..e598948 100644
 --- a/src/infra/update-database-backup.ts
 +++ b/src/infra/update-database-backup.ts
-@@ -28,9 +28,13 @@ import { formatErrorMessageWithCode } from "./errors.js";
+@@ -24,9 +24,13 @@ import { formatErrorMessageWithCode } from "./errors.js";
  import { isSqliteSnapshotFile } from "./sqlite-file-header.js";
  import { resolveSqliteDatabaseFilePaths } from "./sqlite-files.js";
  import { throwSqliteLifecycleErrors } from "./sqlite-lifecycle-errors.js";
@@ -1844,7 +2603,7 @@ index 6d2ce6a..7aaab7e 100644
  import { measureUpdateStateFiles } from "./update-candidate-io.js";
  import { UpdateStateDatabaseOwnerSchema, recoveryOwner } from "./update-candidate-paths.js";
  import type { UpdateStateInspectionProgress } from "./update-candidate-state.diagnostics.js";
-@@ -42,6 +46,7 @@ import {
+@@ -38,6 +42,7 @@ import {
    discoverUpdateStateSchemaInspectionInProcess,
    UpdateStateSchemaInspectionPlanSchema,
  } from "./update-candidate-state.js";
@@ -1852,7 +2611,7 @@ index 6d2ce6a..7aaab7e 100644
  import {
    readUpdateStateDatabaseSizes,
    readUpdateStateDatabaseSizesInProcess,
-@@ -620,106 +625,122 @@ export async function createUpdateDatabaseBackup({
+@@ -624,106 +629,122 @@ export async function createUpdateDatabaseBackup({
      const identity = await fs.lstat(directory, { bigint: true });
      try {
        const sourceEnv = input.env ?? process.env;
@@ -2073,185 +2832,24 @@ index 6d2ce6a..7aaab7e 100644
      } catch (error) {
        // Partial artifacts stay with recovery; this parent never races the SQLite scratch owners.
        throw new Error(
-diff --git a/src/infra/update-recovery-doctor-retention.test.ts b/src/infra/update-recovery-doctor-retention.test.ts
-new file mode 100644
-index 0000000..05be71f
---- /dev/null
-+++ b/src/infra/update-recovery-doctor-retention.test.ts
-@@ -0,0 +1,155 @@
-+import { randomUUID } from "node:crypto";
-+import fs from "node:fs";
-+import path from "node:path";
-+import { afterEach, expect, it, vi } from "vitest";
-+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-+import { createMissingConfigRecoveryManifest } from "../commands/update-recovery-manifest.test-support.js";
-+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
-+import { retireExpiredStandaloneDoctorCaptures } from "./doctor-capture-retention.js";
-+import { resolveUpdateCaptureRoot } from "./update-capture-paths.js";
-+import * as seal from "./update-recovery-capture-seal.js";
-+
-+const dirs = useAutoCleanupTempDirTracker(afterEach);
-+afterEach(() => {
-+  vi.restoreAllMocks();
-+  closeOpenClawStateDatabaseForTest();
-+});
-+const now = Date.parse("2026-09-30T12:00:00.000Z");
-+const day = 24 * 60 * 60_000;
-+
-+function fixture() {
-+  const stateDir = path.join(fs.realpathSync(dirs.make("doctor-retention-bounds-")), "state");
-+  fs.mkdirSync(stateDir);
-+  const store = resolveUpdateCaptureRoot(stateDir);
-+  const manifest = (runId: string, ageDays: number) =>
-+    JSON.stringify(
-+      createMissingConfigRecoveryManifest({
-+        runId,
-+        installRoot: stateDir,
-+        stateDir,
-+        configPath: path.join(stateDir, "openclaw.json"),
-+        createdAt: new Date(now - ageDays * day).toISOString(),
-+      }),
-+    );
-+  const sealed = (runId: string, ageDays: number, directory = path.join(store, runId)) => {
-+    fs.mkdirSync(directory, { recursive: true });
-+    fs.writeFileSync(path.join(directory, "manifest.json"), manifest(runId, ageDays));
-+    return directory;
-+  };
-+  const retire = (keepRunId: string, assertCurrent: () => void = vi.fn()) =>
-+    retireExpiredStandaloneDoctorCaptures({ stateDir, keepRunId, now, assertCurrent });
-+  return { stateDir, store, manifest, sealed, retire };
-+}
-+
-+const doctorId = () => `doctor-${randomUUID()}`;
-+
-+it("bounds sealed standalone Doctor captures by count and age while preserving protected copies", async () => {
-+  const f = fixture();
-+  const expired = f.sealed(doctorId(), 31);
-+  const recent = f.sealed(doctorId(), 1);
-+  const retainedRecent = [2, 3].map((age) => f.sealed(doctorId(), age));
-+  const surplus = [4, 5].map((age) => f.sealed(doctorId(), age));
-+  const withOutcome = f.sealed(doctorId(), 6);
-+  fs.writeFileSync(path.join(withOutcome, "outcome.json"), "{}");
-+  const incomplete = path.join(f.store, doctorId());
-+  fs.mkdirSync(incomplete);
-+  const update = f.sealed(randomUUID(), 40);
-+  const linkedId = doctorId();
-+  const linkedTarget = f.sealed(linkedId, 31, path.join(f.stateDir, "linked-capture"));
-+  const linked = path.join(f.store, linkedId);
-+  fs.symlinkSync(linkedTarget, linked, "dir");
-+  const interrupted: string[] = [];
-+  for (const kind of ["linked", "copied", "conflicting"]) {
-+    const retained = f.sealed(doctorId(), 31);
-+    const finalPath = path.join(retained, "manifest.json");
-+    const partialPath = `${finalPath}.partial`;
-+    if (kind === "linked") {
-+      fs.linkSync(finalPath, partialPath);
-+    } else if (kind === "copied") {
-+      fs.copyFileSync(finalPath, partialPath);
-+    } else {
-+      fs.writeFileSync(partialPath, "different, unverified bytes");
-+    }
-+    interrupted.push(retained);
-+  }
-+  const assertCurrent = vi.fn();
-+
-+  const result = await f.retire(path.basename(recent), assertCurrent);
-+
-+  expect(result.warnings).toEqual([]);
-+  expect(result.retired.toSorted()).toEqual([expired, ...surplus].toSorted());
-+  expect(assertCurrent).toHaveBeenCalled();
-+  expect(fs.existsSync(expired)).toBe(false);
-+  for (const retained of [
-+    recent,
-+    ...retainedRecent,
-+    withOutcome,
-+    incomplete,
-+    update,
-+    linkedTarget,
-+    ...interrupted,
-+  ]) {
-+    expect(fs.lstatSync(retained).isDirectory()).toBe(true);
-+  }
-+  expect(fs.lstatSync(linked).isSymbolicLink()).toBe(true);
-+  expect(fs.readlinkSync(linked)).toBe(linkedTarget);
-+
-+  // The age bound also applies when fewer than three eligible copies remain.
-+  fs.rmSync(retainedRecent[1]!, { recursive: true });
-+  const expiredWithinCount = f.sealed(doctorId(), 40);
-+  expect(await f.retire(path.basename(recent))).toEqual({
-+    retired: [expiredWithinCount],
-+    warnings: [],
-+  });
-+  expect(await f.retire(path.basename(recent))).toEqual({ retired: [], warnings: [] });
-+  await expect(
-+    f.retire(path.basename(recent), () => {
-+      throw new Error("maintenance custody expired");
-+    }),
-+  ).rejects.toThrow("maintenance custody expired");
-+  expect(fs.lstatSync(recent).isDirectory()).toBe(true);
-+});
-+
-+it("rechecks each candidate before deletion and preserves a capture that changed", async () => {
-+  const f = fixture();
-+  const current = f.sealed(doctorId(), 1);
-+  for (const age of [2, 3]) {
-+    f.sealed(doctorId(), age);
-+  }
-+  const changed = f.sealed(doctorId(), 4);
-+  const replaced = f.sealed(doctorId(), 5);
-+  const pending = seal.hasPendingUpdateRecoverySeal;
-+  const mutated = new Set<string>();
-+  vi.spyOn(seal, "hasPendingUpdateRecoverySeal").mockImplementation(async (directory) => {
-+    if (!mutated.has(directory)) {
-+      mutated.add(directory);
-+      if (directory === changed) {
-+        // Same identity, different sealed evidence.
-+        fs.writeFileSync(
-+          path.join(changed, "manifest.json"),
-+          f.manifest(path.basename(changed), 4.5),
-+        );
-+      } else if (directory === replaced) {
-+        // Identical evidence in a replacement directory; keep the original inode alive.
-+        const raw = fs.readFileSync(path.join(replaced, "manifest.json"));
-+        fs.renameSync(replaced, `${replaced}.moved`);
-+        fs.mkdirSync(replaced);
-+        fs.writeFileSync(path.join(replaced, "manifest.json"), raw);
-+      }
-+    }
-+    return pending(directory);
-+  });
-+
-+  const result = await f.retire(path.basename(current));
-+
-+  expect(result.retired).toEqual([]);
-+  expect(result.warnings).toHaveLength(2);
-+  expect(result.warnings).toEqual(
-+    expect.arrayContaining([
-+      expect.stringContaining(`${changed}: Capture changed during retirement`),
-+      expect.stringContaining(`${replaced}: Capture changed during retirement`),
-+    ]),
-+  );
-+  expect(fs.existsSync(path.join(changed, "manifest.json"))).toBe(true);
-+  expect(fs.existsSync(path.join(replaced, "manifest.json"))).toBe(true);
-+});
 diff --git a/src/infra/worker-task-server.ts b/src/infra/worker-task-server.ts
-index 919aec2..779cad1 100644
+index eab3434..ea46286 100644
 --- a/src/infra/worker-task-server.ts
 +++ b/src/infra/worker-task-server.ts
-@@ -52,6 +52,8 @@ export function serveOwnedWorkerTasks<Output, Input = unknown>(
-     transferList?: (value: Output) => Transferable[];
-     closeResource?: (key?: string) => void | Promise<void>;
-     encodeResourceError?: (error: unknown) => unknown;
-+    /** Wake a synchronous consumer only after its reply or resource receipt is queued. */
-+    onReplySent?: () => void;
-     /** Unknown native state cannot publish a reusable task failure before isolate exit. */
-     retireOnError?: boolean;
-     /** Guest runtimes own their heap budget and lifetime across task boundaries. */
+@@ -52,6 +52,8 @@ type OwnedWorkerTaskServerOptions<Output> = {
+   transferList?: (value: Output) => Transferable[];
+   closeResource?: (key?: string) => void | Promise<void>;
+   encodeResourceError?: (error: unknown) => unknown;
++  /** Wake a synchronous consumer after a reply or receipt is queued. */
++  onReplySent?: () => void;
+   /** Unknown native state cannot publish a reusable task failure before isolate exit. */
+   retireOnError?: boolean;
+   /** Guest runtimes own their heap budget and lifetime across task boundaries. */
 diff --git a/src/plugins/loader.async-preparation.test.ts b/src/plugins/loader.async-preparation.test.ts
-index ffae5f5..f202496 100644
+index 2f589e8..7f29ce1 100644
 --- a/src/plugins/loader.async-preparation.test.ts
 +++ b/src/plugins/loader.async-preparation.test.ts
-@@ -15,7 +15,7 @@ import {
+@@ -16,7 +16,7 @@ import {
    useNoBundledPlugins,
    writePlugin,
  } from "./loader.test-fixtures.js";
@@ -2260,10 +2858,10 @@ index ffae5f5..f202496 100644
  import * as preparation from "./plugin-generation-worker.js";
  import { getPluginInstance } from "./plugin-instance-scope.js";
  import { withPluginSourceCaptureStorage } from "./plugin-source-capture-context.js";
-@@ -359,6 +359,80 @@ it.each(["synchronous CLI", "cached async"])("loads %s without worker acquisitio
+@@ -393,6 +393,80 @@ it.each(["synchronous CLI", "cached async"])("loads %s without worker acquisitio
    }),
  );
-
+ 
 +it("uses worker preparation through the Gateway startup owner", () =>
 +  isolated(async ({ first, second, options }) => {
 +    const { prepareGatewayPluginLoad } = await import("../gateway/server-plugin-bootstrap.js");
@@ -2341,264 +2939,11 @@ index ffae5f5..f202496 100644
  it.each([
    { first: "lenient", second: "strict" },
    { first: "strict", second: "lenient" },
-diff --git a/src/plugins/plugin-generation-artifact.hashing.test.ts b/src/plugins/plugin-generation-artifact.hashing.test.ts
-new file mode 100644
-index 0000000..95baa78
---- /dev/null
-+++ b/src/plugins/plugin-generation-artifact.hashing.test.ts
-@@ -0,0 +1,247 @@
-+import { createHash } from "node:crypto";
-+import fs from "node:fs";
-+import { tmpdir } from "node:os";
-+import path from "node:path";
-+import { afterEach, expect, it, vi } from "vitest";
-+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-+import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
-+import { capturePluginGenerationArtifact } from "./plugin-generation-artifact.js";
-+import { createPluginGenerationReceipt } from "./plugin-generation-receipt.js";
-+import { withPluginSourceCaptureDirectory } from "./plugin-package-metadata-capture.js";
-+import { withPluginSourceCaptureStorage } from "./plugin-source-capture-context.js";
-+import {
-+  createPluginNativeCaptureRoot,
-+  createPluginSourceCaptureRoot,
-+} from "./plugin-source-capture-directory.js";
-+import { hashPluginSourceFile } from "./plugin-source-file.js";
-+
-+const temporaryDirectories = useAutoCleanupTempDirTracker(afterEach);
-+const artifacts: ReturnType<typeof capturePluginGenerationArtifact>[] = [];
-+afterEach(() => {
-+  vi.restoreAllMocks();
-+  for (const artifact of artifacts.splice(0)) {
-+    artifact.dispose();
-+  }
-+});
-+
-+/** Count bytes read through descriptors whose inode satisfies each named matcher. */
-+function observeReads<Name extends string>(
-+  matchers: Record<Name, (stat: fs.BigIntStats) => boolean>,
-+) {
-+  const readSync = fs.readSync;
-+  const observed = Object.fromEntries(
-+    Object.keys(matchers).map((name) => [name, { bytes: 0, calls: 0 }]),
-+  ) as Record<Name, { bytes: number; calls: number }>;
-+  const spy = vi.spyOn(fs, "readSync").mockImplementation((...arguments_) => {
-+    const length = Reflect.apply(readSync, fs, arguments_);
-+    const current = fs.fstatSync(arguments_[0], { bigint: true });
-+    for (const name of Object.keys(matchers) as Name[]) {
-+      if (matchers[name](current)) {
-+        observed[name].bytes += length;
-+        observed[name].calls += 1;
-+      }
-+    }
-+    return length;
-+  });
-+  return { observed, restore: () => spy.mockRestore() };
-+}
-+
-+// The patched 2026.10.5 capture inspected cold copies once, at receipt finalization.
-+// 2026.11.11 binds each destination to a hash of its pinned copied descriptor and
-+// rejects a replaced destination before admission (see the streaming tests), so the
-+// receipt path read is a second, deliberate verification of the same private copy.
-+it("inspects copied bytes from the pinned copy and the receipt recheck before admission", () => {
-+  const root = fs.realpathSync(temporaryDirectories.make("plugin-receipt-hashing-"));
-+  const sourceDirectory = path.join(root, "source");
-+  const captureDirectory = path.join(root, "captures");
-+  fs.mkdirSync(sourceDirectory);
-+  fs.mkdirSync(captureDirectory);
-+  const source = path.join(sourceDirectory, "payload.dat");
-+  const bytes = Buffer.alloc(2 * 1024 * 1024 + 3, "receipt bytes");
-+  fs.writeFileSync(source, bytes);
-+  const original = fs.statSync(source, { bigint: true });
-+  const reads = observeReads({
-+    copied: (current) =>
-+      current.size === BigInt(bytes.length) &&
-+      (current.dev !== original.dev || current.ino !== original.ino),
-+  });
-+  let artifact: ReturnType<typeof capturePluginGenerationArtifact>;
-+  try {
-+    artifact = withPluginSourceCaptureDirectory(captureDirectory, () =>
-+      capturePluginGenerationArtifact(sourceDirectory),
-+    );
-+    artifacts.push(artifact);
-+  } finally {
-+    reads.restore();
-+  }
-+
-+  // One pinned-descriptor content hash plus one receipt pass; never a third read.
-+  expect(reads.observed.copied.bytes).toBe(2 * bytes.length);
-+  const expectedReceipt = createHash("sha256")
-+    .update("package-0\0directory\0\0file\0payload.dat\0")
-+    .update(String(bytes.length))
-+    .update("\0")
-+    .update(bytes)
-+    .digest("hex");
-+  expect(artifact.sourceDigest).toBe(expectedReceipt);
-+  expect(fs.readFileSync(artifact.resolve(source))).toEqual(bytes);
-+  fs.writeFileSync(source, "changed original");
-+  // The private copy retains its admitted bytes after the original changes.
-+  expect(fs.readFileSync(artifact.resolve(source))).toEqual(bytes);
-+});
-+
-+it("validates prepared ordinary targets before reusing a receipt", () => {
-+  const root = fs.realpathSync(temporaryDirectories.make("plugin-receipt-prepared-"));
-+  const target = path.join(root, "captured.js");
-+  fs.writeFileSync(target, "original");
-+  const content = hashPluginSourceFile(target, root);
-+  const first = createPluginGenerationReceipt();
-+  first.marker("file\0captured.js\0");
-+  first.file({
-+    target,
-+    boundary: root,
-+    sizeBytes: content.sizeBytes,
-+    native: false,
-+    onContent: () => {},
-+  });
-+  const prepared = first.finish();
-+  fs.writeFileSync(target, "changed!");
-+  const second = createPluginGenerationReceipt(prepared);
-+  second.marker("file\0captured.js\0");
-+  second.file({
-+    target,
-+    boundary: root,
-+    sizeBytes: content.sizeBytes,
-+    native: false,
-+    prepared: content,
-+    onContent: () => {},
-+  });
-+  expect(() => second.finish()).toThrow(
-+    "Plugin source changed while preparing its reload; retry after the edit finishes.",
-+  );
-+});
-+
-+it("reuses a prepared receipt after rechecking ordinary copies without rereading native bytes", () => {
-+  const root = fs.realpathSync(temporaryDirectories.make("plugin-receipt-native-reuse-"));
-+  const ordinary = path.join(root, "index.js");
-+  const native = path.join(root, "addon.node");
-+  fs.writeFileSync(ordinary, "module.exports = 42;");
-+  fs.writeFileSync(native, Buffer.alloc(256 * 1024 + 7, 0x7f));
-+  const nativeContent = hashPluginSourceFile(native, root);
-+  const ordinaryContent = hashPluginSourceFile(ordinary, root);
-+  const record = (receipt: ReturnType<typeof createPluginGenerationReceipt>, warm: boolean) => {
-+    const facts: string[] = [];
-+    receipt.marker("file\0index.js\0");
-+    receipt.file({
-+      target: ordinary,
-+      boundary: root,
-+      sizeBytes: ordinaryContent.sizeBytes,
-+      native: false,
-+      ...(warm ? { prepared: ordinaryContent } : {}),
-+      onContent: (fact) => facts.push(fact.contentHash),
-+    });
-+    receipt.marker("file\0addon.node\0");
-+    receipt.file({
-+      target: native,
-+      boundary: root,
-+      sizeBytes: nativeContent.sizeBytes,
-+      native: true,
-+      ...(warm ? { prepared: nativeContent } : {}),
-+      onContent: () => {},
-+    });
-+    return facts;
-+  };
-+  const cold = createPluginGenerationReceipt();
-+  const coldFacts = record(cold, false);
-+  const initial = cold.finish();
-+  expect(coldFacts).toEqual([ordinaryContent.contentHash]);
-+
-+  const nativeIdentity = fs.statSync(native, { bigint: true });
-+  const ordinaryIdentity = fs.statSync(ordinary, { bigint: true });
-+  const reads = observeReads({
-+    native: (stat) => stat.dev === nativeIdentity.dev && stat.ino === nativeIdentity.ino,
-+    ordinary: (stat) => stat.dev === ordinaryIdentity.dev && stat.ino === ordinaryIdentity.ino,
-+  });
-+  try {
-+    const warm = createPluginGenerationReceipt(initial);
-+    const warmFacts = record(warm, true);
-+    expect(warm.finish()).toEqual(initial);
-+    expect(warmFacts).toEqual([ordinaryContent.contentHash]);
-+  } finally {
-+    reads.restore();
-+  }
-+  expect(reads.observed.native.calls).toBe(0);
-+  // The ordinary destination is still rechecked exactly once on the receipt hit.
-+  expect(reads.observed.ordinary.bytes).toBe(ordinaryContent.sizeBytes);
-+  expect(reads.observed.ordinary.calls).toBeGreaterThan(0);
-+
-+  // A changed ordinary copy is refused on the hit instead of reusing the receipt.
-+  fs.writeFileSync(ordinary, "module.exports = 43;");
-+  const changed = createPluginGenerationReceipt(initial);
-+  record(changed, true);
-+  expect(() => changed.finish()).toThrow(
-+    "Plugin source changed while preparing its reload; retry after the edit finishes.",
-+  );
-+  // Without prepared facts the receipt misses and replays every byte for a new digest.
-+  const replayed = createPluginGenerationReceipt(initial);
-+  record(replayed, false);
-+  expect(replayed.finish().sourceDigest).not.toBe(initial.sourceDigest);
-+});
-+
-+it("keeps execution copies in temporary storage while native captures retain state placement", async () => {
-+  await withOpenClawTestState({ label: "plugin-execution-copy-placement" }, async (state) => {
-+    const temporary = fs.realpathSync(temporaryDirectories.make("plugin-execution-temp-"));
-+    for (const name of ["TMPDIR", "TMP", "TEMP"]) {
-+      vi.stubEnv(name, temporary);
-+    }
-+    const source = state.path("plugin");
-+    fs.mkdirSync(source);
-+    fs.writeFileSync(path.join(source, "index.cjs"), "module.exports = 42;");
-+    const native = createPluginNativeCaptureRoot();
-+    const worker = createPluginSourceCaptureRoot(state.stateDir, "openclaw-model-catalog-");
-+    try {
-+      const ordinary = capturePluginGenerationArtifact(source);
-+      artifacts.push(ordinary);
-+      expect(path.relative(tmpdir(), ordinary.boundaryRoot).startsWith("..")).toBe(false);
-+      expect(path.relative(tmpdir(), worker.directory).startsWith("..")).toBe(false);
-+      expect(
-+        path
-+          .relative(path.join(state.stateDir, "tmp", "plugin-captures"), native.directory)
-+          .startsWith(".."),
-+      ).toBe(false);
-+      const explicit = withPluginSourceCaptureStorage(
-+        { stateDir: state.stateDir, placement: "state" },
-+        () => capturePluginGenerationArtifact(source),
-+      );
-+      artifacts.push(explicit);
-+      expect(
-+        path
-+          .relative(path.join(state.stateDir, "tmp", "plugin-captures"), explicit.boundaryRoot)
-+          .startsWith(".."),
-+      ).toBe(false);
-+    } finally {
-+      await worker.release();
-+      await native.disposeAsync();
-+      vi.unstubAllEnvs();
-+    }
-+  });
-+});
-+
-+it("does not capture its own temporary tree when the source contains temporary storage", () => {
-+  const source = fs.realpathSync(temporaryDirectories.make("plugin-containing-temp-"));
-+  const temporary = path.join(source, "runtime-temporary");
-+  fs.mkdirSync(temporary);
-+  fs.writeFileSync(path.join(source, "index.cjs"), "module.exports = 42;");
-+  for (const name of ["TMPDIR", "TMP", "TEMP"]) {
-+    vi.stubEnv(name, temporary);
-+  }
-+  try {
-+    const artifact = capturePluginGenerationArtifact(source);
-+    artifacts.push(artifact);
-+    expect(fs.readFileSync(artifact.resolve(path.join(source, "index.cjs")), "utf8")).toBe(
-+      "module.exports = 42;",
-+    );
-+  } finally {
-+    vi.unstubAllEnvs();
-+  }
-+});
 diff --git a/src/plugins/plugin-generation-preparation.worker.ts b/src/plugins/plugin-generation-preparation.worker.ts
-index 30b09cc..436221e 100644
+index d59062a..bbbe2f6 100644
 --- a/src/plugins/plugin-generation-preparation.worker.ts
 +++ b/src/plugins/plugin-generation-preparation.worker.ts
-@@ -527,7 +527,11 @@ serveOwnedWorkerTasks<GenerationWorkerReply>(
+@@ -538,7 +538,11 @@ serveOwnedWorkerTasks<GenerationWorkerReply>(
          const { root: source } = await captureResource.request({
            type: "source",
            captureId: command.captureId,
@@ -2612,7 +2957,7 @@ index 30b09cc..436221e 100644
          });
          if (!source) {
 diff --git a/src/plugins/plugin-generation-worker-contract.ts b/src/plugins/plugin-generation-worker-contract.ts
-index 3ec5c45..9acd7b2 100644
+index ea9afd2..b7520f4 100644
 --- a/src/plugins/plugin-generation-worker-contract.ts
 +++ b/src/plugins/plugin-generation-worker-contract.ts
 @@ -26,6 +26,11 @@ export type GenerationWorkerInput = (
@@ -2627,75 +2972,11 @@ index 3ec5c45..9acd7b2 100644
        installRoots: PluginInstallRoots;
        readOnly: boolean;
        retainSourceCustody?: boolean;
-diff --git a/src/plugins/plugin-generation-worker.notifications.test.ts b/src/plugins/plugin-generation-worker.notifications.test.ts
-new file mode 100644
-index 0000000..0517277
---- /dev/null
-+++ b/src/plugins/plugin-generation-worker.notifications.test.ts
-@@ -0,0 +1,58 @@
-+import fs from "node:fs";
-+import path from "node:path";
-+import { afterEach, expect, it, vi } from "vitest";
-+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-+import { captureRetainedNativeWorkerSource } from "../infra/worker-native-lifecycle.js";
-+import { createFixture } from "./plugin-generation-artifact.admission.test-support.js";
-+import { preparePluginGenerationArtifact } from "./plugin-generation-worker.js";
-+import { withPluginSourceCaptureStorage } from "./plugin-source-capture-context.js";
-+
-+const temporaryDirectories = useAutoCleanupTempDirTracker(afterEach);
-+const workersActive = () =>
-+  captureRetainedNativeWorkerSource({ runtimeGeneration: undefined }).hasActiveWorkers;
-+
-+afterEach(() => {
-+  vi.restoreAllMocks();
-+});
-+
-+// The patched 2026.10.5 worker served artifact methods over synchronous RPC and had to
-+// wake each join on a reply notification. The 2026.11.11 worker reconstructs the
-+// artifact in the consuming isolate, so repeated host module preparation must not
-+// join (or poll) the preparation worker at all.
-+it("prepares captured modules repeatedly without synchronous worker joins or polls", async () => {
-+  const root = fs.realpathSync(temporaryDirectories.make("plugin-worker-notification-"));
-+  const fixture = createFixture(path.join(root, "installed"), false);
-+  await withPluginSourceCaptureStorage({ stateDir: root, placement: "temporary" }, async () => {
-+    const prepared = await preparePluginGenerationArtifact({
-+      rootDir: fixture.root,
-+      source: fixture.entry,
-+    });
-+    const wait = vi.spyOn(Atomics, "wait");
-+    try {
-+      for (let index = 0; index < 24; index += 1) {
-+        prepared.artifact.prepareModule(prepared.artifact.resolve(fixture.entry));
-+        prepared.artifact.prepareNativeScopes();
-+      }
-+      expect(wait).not.toHaveBeenCalled();
-+    } finally {
-+      wait.mockRestore();
-+      await prepared.artifact.disposeAsync();
-+    }
-+  });
-+  expect(workersActive()).toBe(false);
-+});
-+
-+it("keeps worker rejection and cleanup observable through the notification path", async () => {
-+  const root = fs.realpathSync(temporaryDirectories.make("plugin-worker-notification-failure-"));
-+  const fixture = createFixture(path.join(root, "installed"), false);
-+
-+  await withPluginSourceCaptureStorage({ stateDir: root, placement: "temporary" }, async () => {
-+    await expect(
-+      preparePluginGenerationArtifact({
-+        rootDir: path.join(fixture.root, "missing"),
-+        source: fixture.entry,
-+      }),
-+    ).rejects.toThrow();
-+  });
-+  expect(workersActive()).toBe(false);
-+});
 diff --git a/src/plugins/plugin-generation-worker.test.ts b/src/plugins/plugin-generation-worker.test.ts
-index c008b57..1113e12 100644
+index da4e882..9b0f443 100644
 --- a/src/plugins/plugin-generation-worker.test.ts
 +++ b/src/plugins/plugin-generation-worker.test.ts
-@@ -37,6 +37,7 @@ import {
+@@ -38,6 +38,7 @@ import {
    preparePluginNativeAdmissions,
    settlePluginNativeAdmissions,
  } from "./plugin-native-admission-state.js";
@@ -2703,7 +2984,7 @@ index c008b57..1113e12 100644
  import { withPluginSourceAdmissionPublisher } from "./plugin-source-admission-context.js";
  import type { PluginSourceAdmissionReceipt } from "./plugin-source-admission.types.js";
  import { withPluginSourceCaptureStorage } from "./plugin-source-capture-context.js";
-@@ -747,3 +748,60 @@ it("shares one worker while a sibling capture waits on host publication", async
+@@ -890,3 +891,60 @@ it("shares one worker while a sibling capture waits on host publication", async
      await retirePluginCache(siblingCache);
    }
  });
@@ -2765,10 +3046,10 @@ index c008b57..1113e12 100644
 +  });
 +});
 diff --git a/src/plugins/plugin-generation-worker.ts b/src/plugins/plugin-generation-worker.ts
-index f98c15d..4d14a55 100644
+index 5bbf0ee..3394272 100644
 --- a/src/plugins/plugin-generation-worker.ts
 +++ b/src/plugins/plugin-generation-worker.ts
-@@ -52,6 +52,7 @@ import { PluginSnapshotDependencyError } from "./plugin-snapshot-dependency-erro
+@@ -54,6 +54,7 @@ import { PluginSnapshotDependencyError } from "./plugin-snapshot-dependency-erro
  import { withPluginSourceAdmissionPublisher } from "./plugin-source-admission-context.js";
  import { createPluginSourceAdmissionPublisher } from "./plugin-source-admission-store.js";
  import { resolvePluginSourceCaptureStorage } from "./plugin-source-capture-context.js";
@@ -2776,7 +3057,7 @@ index f98c15d..4d14a55 100644
  import { subscribePluginNativeLoads } from "./plugin-source-capture-native-loads.js";
  import { createPluginSourceCaptureState } from "./plugin-source-capture-state.js";
  import { preparePluginSourceSnapshotAdmission } from "./plugin-source-snapshot-artifact.js";
-@@ -275,6 +276,9 @@ async function prepareOwnedPluginGeneration(params: OwnedPreparationParameters)
+@@ -288,6 +289,9 @@ async function prepareOwnedPluginGeneration(params: OwnedPreparationParameters)
    const { pool } = shared;
    const captureId = ++owner.nextCaptureId;
    const storage = resolvePluginSourceCaptureStorage();
@@ -2786,7 +3067,7 @@ index f98c15d..4d14a55 100644
    const installRoots = resolveActivePluginInstallRoots();
    const publishAdmission = createPluginSourceAdmissionPublisher({
      stateDir: installRoots.stateDir,
-@@ -573,6 +577,7 @@ async function prepareOwnedPluginGeneration(params: OwnedPreparationParameters)
+@@ -592,6 +596,7 @@ async function prepareOwnedPluginGeneration(params: OwnedPreparationParameters)
        entryFile,
        bundledReloadSource,
        storage,
@@ -2801,7 +3082,7 @@ index 03d2b3a..c5138ad 100644
 @@ -69,6 +69,108 @@ it("releases the first resolver owner while a later workspace keeps the dispatch
    }
  });
-
+ 
 +it("keeps unrelated native imports outside the captured artifact's worker operations", async () => {
 +  const directory = temp.make("plugin-native-unrelated-imports-");
 +  const root = path.join(directory, "plugin");
@@ -2907,91 +3188,6 @@ index 03d2b3a..c5138ad 100644
  it("cleans up rejected native ESM acquisitions and failed compiled evaluations", async () => {
    const root = temp.make("plugin-native-failed-acquisition-");
    const captures = temp.make("plugin-native-failed-captures-");
-diff --git a/src/plugins/plugin-native-admission-module-graph.test.ts b/src/plugins/plugin-native-admission-module-graph.test.ts
-new file mode 100644
-index 0000000..d5dfe85
---- /dev/null
-+++ b/src/plugins/plugin-native-admission-module-graph.test.ts
-@@ -0,0 +1,79 @@
-+import fs from "node:fs";
-+import { expect, it, vi } from "vitest";
-+import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
-+import { writePersistedInstalledPluginIndex } from "./installed-plugin-index-store-write.js";
-+import { readPersistedInstalledPluginIndex } from "./installed-plugin-index-store.js";
-+import { createPluginCache, retirePluginCache, withPluginCache } from "./plugin-cache.js";
-+import { createFixture } from "./plugin-generation-artifact.admission.test-support.js";
-+import { capturePluginGenerationArtifact } from "./plugin-generation-artifact.js";
-+import { withPluginLifecycleLease } from "./plugin-lifecycle-lease.js";
-+import {
-+  preparePluginNativeAdmissions,
-+  settlePluginNativeAdmissions,
-+} from "./plugin-native-admission-state.js";
-+
-+it("shares the live native event source across duplicated module graphs", async () => {
-+  await withOpenClawTestState({ label: "native-event-module-graphs" }, async (state) => {
-+    vi.resetModules();
-+    const firstGraph = await import("./plugin-source-capture-native-loads.js");
-+    const observed: string[] = [];
-+    const release = firstGraph.subscribePluginNativeLoads((filename) => observed.push(filename));
-+    try {
-+      vi.resetModules();
-+      const secondGraph = await import("./plugin-source-capture-native-loads.js");
-+      const filename = state.path("shared-native.node");
-+      secondGraph.recordPluginNativeLoad(filename);
-+      expect(observed).toEqual([filename]);
-+      release();
-+      secondGraph.recordPluginNativeLoad(state.path("released-native.node"));
-+      expect(observed).toEqual([filename]);
-+    } finally {
-+      release();
-+    }
-+  });
-+});
-+
-+it("shares persisted native admission across duplicated module graphs", async () => {
-+  await withOpenClawTestState({ label: "native-module-graph-lineage" }, async (state) => {
-+    const fixture = createFixture(state.path("installed"), true);
-+    await writePersistedInstalledPluginIndex(fixture.index, { stateDir: state.stateDir });
-+    const seedCache = createPluginCache();
-+    preparePluginNativeAdmissions(fixture.index, seedCache);
-+    const seedArtifact = withPluginCache(seedCache, () =>
-+      capturePluginGenerationArtifact(fixture.root),
-+    );
-+    try {
-+      await withPluginLifecycleLease({ env: state.env }, () =>
-+        settlePluginNativeAdmissions(seedCache),
-+      );
-+      const persisted = await readPersistedInstalledPluginIndex({ stateDir: state.stateDir });
-+      if (!persisted) {
-+        throw new Error("Native admission did not persist its installed index");
-+      }
-+      const receipt = Object.values(persisted.plugins[0]?.sourceAdmissions ?? {})[0];
-+      const capturedPath = receipt?.nativeArtifacts[fixture.filename]?.capturedPath;
-+      expect(capturedPath).toBeDefined();
-+
-+      vi.resetModules();
-+      const firstGraph = await import("./plugin-native-admission-state.js");
-+      vi.resetModules();
-+      const secondGraph = await import("./plugin-generation-artifact.js");
-+      const cache = createPluginCache();
-+      firstGraph.preparePluginNativeAdmissions(persisted, cache);
-+      const secondArtifact = withPluginCache(cache, () =>
-+        secondGraph.capturePluginGenerationArtifact(fixture.root),
-+      );
-+      try {
-+        expect(fs.realpathSync(secondArtifact.resolve(fixture.filename))).toBe(
-+          fs.realpathSync(capturedPath!),
-+        );
-+      } finally {
-+        await secondArtifact.disposeAsync();
-+        await retirePluginCache(cache);
-+      }
-+    } finally {
-+      await seedArtifact.disposeAsync();
-+      await retirePluginCache(seedCache);
-+    }
-+  });
-+});
 diff --git a/src/plugins/plugin-native-admission-state.ts b/src/plugins/plugin-native-admission-state.ts
 index 7b4774f..a838306 100644
 --- a/src/plugins/plugin-native-admission-state.ts
@@ -3024,7 +3220,7 @@ index 7b4774f..a838306 100644
 +  Symbol.for("openclaw.pluginNativeAdmissionSnapshotOwners"),
 +  () => new WeakMap(),
 +);
-
+ 
  /** Publication bounds reusable code to the installed entries and configured workspaces. */
  export function publishInspectionNativeEsmPolicy(
 @@ -91,7 +103,10 @@ export function adoptPluginNativeAdmissions(
@@ -3080,7 +3276,7 @@ index 5b76c88..a57a359 100644
  } from "./plugin-source-capture-directory.test-support.js";
 +import { resolvePluginSourceCaptureFallbackPrefix } from "./plugin-source-capture-path.js";
  import { pluginProcessRuntimeEntrypoints } from "./process-runtime.test-support.js";
-
+ 
  const temp = createTempDirTracker();
 @@ -291,7 +293,14 @@ function capturePaths(boundaryRoot: string, capturedFile: string, worker = false
    const captureRoot = worker ? path.dirname(boundaryRoot) : boundaryRoot;
@@ -3097,7 +3293,7 @@ index 5b76c88..a57a359 100644
 +  }
    return { boundaryRoot, capturedFile, captureRoot, instanceRoot };
  }
-
+ 
 @@ -415,8 +424,11 @@ it("retains mapped addons through exit; reclaims at startup", async () => {
      result.stdout,
    );
@@ -3119,7 +3315,7 @@ index 5b76c88..a57a359 100644
 +  expect(observed.directories.every((directory) => !fs.existsSync(directory))).toBe(true);
    expect(fs.readdirSync(path.join(stateDir, "tmp", "plugin-captures"))).toEqual([]);
  });
-
+ 
 @@ -434,6 +447,7 @@ it("disposes captures while sibling workers remain active", () => {
    const result = runChild(
      `
@@ -3151,7 +3347,7 @@ index 5b76c88..a57a359 100644
 +  // Disposable execution copies never touch the state volume.
 +  expect(fs.existsSync(path.join(stateDir, "tmp", "plugin-captures"))).toBe(false);
  });
-
+ 
  it.each(["natural", "failure", "explicit", "signal"])(
 @@ -482,9 +501,13 @@ it.each(["natural", "failure", "explicit", "signal"])(
        mode === "natural" ? 0 : mode === "failure" ? 1 : mode === "explicit" ? 2 : 143,
@@ -3187,7 +3383,7 @@ index 5b76c88..a57a359 100644
    fs.writeFileSync(path.join(legacy, "sentinel"), "legacy files have no custody token");
    age(legacy);
 -  vi.stubEnv("TMPDIR", path.dirname(legacy));
-
+ 
    const time = createGatewaySchedulerClock();
    const scheduler = createTestGatewayScheduler(time.clock);
 diff --git a/src/plugins/plugin-source-capture-directory.ts b/src/plugins/plugin-source-capture-directory.ts
@@ -3217,7 +3413,7 @@ index ee3c4a2..8725f3d 100644
 @@ -666,13 +672,34 @@ export function createPluginNativeCaptureRoot(
    }
  }
-
+ 
 +/**
 + * Disposable execution copies use process-local scratch unless an inspection explicitly
 + * selects its storage. Native admissions keep their own durable placement.
@@ -3259,7 +3455,7 @@ index 015ee5b..4daa09b 100644
    SQLITE_STAGING_TOKEN_FILES,
  } from "../infra/sqlite-staging-token.js";
 +import { resolveGlobalSingleton } from "../shared/global-singleton.js";
-
+ 
  export async function reclaimLegacyPluginCapture(candidate: PluginCaptureReclaimCandidate) {
    const current = fs.lstatSync(candidate.directory);
 @@ -63,24 +64,39 @@ export type NativeCaptureMaintenance = {
@@ -3281,7 +3477,7 @@ index 015ee5b..4daa09b 100644
 +    installed: false,
 +  }),
 +);
-
+ 
  export function recordPluginNativeLoad(filename: string): void {
 -  observedNativeLoadPaths.add(
 -    process.platform === "win32" ? normalizeWindowsPathPreservingCase(filename) : filename,
@@ -3293,7 +3489,7 @@ index 015ee5b..4daa09b 100644
 +    observer(filename);
 +  }
  }
-
+ 
  export function subscribePluginNativeLoads(observer: (filename: string) => void): () => void {
 -  nativeLoadObservers.add(observer);
 +  nativeLoadObservation.observers.add(observer);
@@ -3302,7 +3498,7 @@ index 015ee5b..4daa09b 100644
 +    nativeLoadObservation.observers.delete(observer);
    };
  }
-
+ 
  function observePluginNativeLoads(): ReadonlySet<string> {
 +  if (nativeLoadObservation.installed) {
 +    return nativeLoadObservation.paths;
@@ -3329,7 +3525,7 @@ index 015ee5b..4daa09b 100644
 +  nativeLoadObservation.installed = true;
 +  return nativeLoadObservation.paths;
  }
-
+ 
  export function createPluginNativeCaptureCustody(ownedRoots: Set<string>) {
 diff --git a/src/plugins/plugin-source-capture-recovery.test.ts b/src/plugins/plugin-source-capture-recovery.test.ts
 index 4c3b5b8..2c35f36 100644
@@ -3341,7 +3537,7 @@ index 4c3b5b8..2c35f36 100644
  } from "./plugin-source-capture-directory.test-support.js";
 +import { resolvePluginSourceCaptureFallbackPrefix } from "./plugin-source-capture-path.js";
  import { writeArtifact as write } from "./public-surface.test-support.js";
-
+ 
  const temp = useAutoCleanupTempDirTracker((cleanup) =>
 @@ -377,6 +378,11 @@ it.each(["sync", "async"])("preserves custody after partial %s disposal", async
    expectBytes(payload, "export default 1");
@@ -3375,13 +3571,13 @@ index 4c3b5b8..2c35f36 100644
    vi.spyOn(fs, "chmodSync").mockImplementation((target, mode) => {
      if (typeof target === "string" && path.dirname(target) === path.dirname(first)) {
 diff --git a/src/plugins/plugin-source-file.copy.test.ts b/src/plugins/plugin-source-file.copy.test.ts
-index b23f70f..f1d3a83 100644
+index a25de47..7396931 100644
 --- a/src/plugins/plugin-source-file.copy.test.ts
 +++ b/src/plugins/plugin-source-file.copy.test.ts
-@@ -24,6 +24,73 @@ function fixture(bytes = Buffer.from("captured")) {
+@@ -25,6 +25,73 @@ function fixture(bytes = Buffer.from("captured")) {
    return { root, source, target, bytes, copy };
  }
-
+ 
 +it.each([
 +  ["small", Buffer.from("captured")],
 +  ["guarded", Buffer.alloc(64 * 1024 + 1, "G")],
@@ -3453,13 +3649,13 @@ index b23f70f..f1d3a83 100644
    const { source, target, bytes, copy } = fixture();
    const admitted = fs.statSync(source, { bigint: true });
 diff --git a/src/plugins/plugin-source-file.ts b/src/plugins/plugin-source-file.ts
-index 611326a..794abe8 100644
+index b6e88b3..fa21a20 100644
 --- a/src/plugins/plugin-source-file.ts
 +++ b/src/plugins/plugin-source-file.ts
 @@ -187,18 +187,45 @@ function resolveNativeCopySource(boundary: string, source: string) {
    return { rootPath, absolutePath: path.join(rootPath, relative) };
  }
-
+ 
 +type CopyPluginSourceFileOptions = {
 +  hashCopiedContent?: boolean;
 +  preserveSourceMode?: boolean;
@@ -3589,7 +3785,7 @@ index 25f23a4..cb68733 100644
 @@ -82,6 +83,51 @@ afterEach(() => {
    cleanupTempDirs(tempDirs);
  });
-
+ 
 +describe("shared bundled-plugin dependencies", () => {
 +  it("reuses the same canonical package when linking shared runtime chunks", () => {
 +    const root = makeRepoRoot([]);
@@ -3725,7 +3921,7 @@ index 42b0dd9..c526341 100644
 @@ -503,6 +504,68 @@ it.each(["schema", "offline"] as const)(
    },
  );
-
+ 
 +it("waits for a foreign PID namespace heartbeat before admitting one discovery snapshot", async () => {
 +  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 +  try {
@@ -3826,10 +4022,10 @@ index 3c00625..aa0d489 100644
            }
            const now = performance.now();
 diff --git a/test/docker-entrypoint.test.ts b/test/docker-entrypoint.test.ts
-index 0ce0d97..abb84a1 100644
+index 4b102a3..abb84a1 100644
 --- a/test/docker-entrypoint.test.ts
 +++ b/test/docker-entrypoint.test.ts
-@@ -13,12 +13,28 @@ function fixture(command: CommandFixture) {
+@@ -13,14 +13,42 @@ function fixture(command: CommandFixture) {
      fs.copyFileSync(path.resolve(file), path.join(root, file));
    }
    fs.mkdirSync(path.join(root, "dist"));
@@ -3847,9 +4043,8 @@ index 0ce0d97..abb84a1 100644
    const cli = String.raw`#!${process.execPath}
  import fs from 'node:fs';
  const args = process.argv.slice(2);
- fs.appendFileSync(process.env.RECORD, JSON.stringify({args, pid:process.pid, parentPid:process.ppid, marker:process.env.OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER})+'\n');
--if (args.includes('doctor')) {
--  if (process.env.INTERRUPT_DOCTOR) {
+-fs.appendFileSync(process.env.RECORD, JSON.stringify({args})+'\n');
++fs.appendFileSync(process.env.RECORD, JSON.stringify({args, pid:process.pid, parentPid:process.ppid, marker:process.env.OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER})+'\n');
 +if (args.includes('config') && args.includes('validate')) {
 +  if (process.env.INTERRUPT_VALIDATE) process.kill(process.ppid, process.env.INTERRUPT_VALIDATE);
 +  process.exit(Number(process.env.VALIDATE_EXIT || 0));
@@ -3857,18 +4052,16 @@ index 0ce0d97..abb84a1 100644
 +const interrupt = args.includes('doctor') ? process.env.INTERRUPT_DOCTOR : process.env.INTERRUPT_INSTALL;
 +if (args.includes('doctor') || args.includes('install')) {
 +  if (interrupt) {
-     for (const signal of ['SIGTERM', 'SIGINT']) {
-       process.on(signal, () => setImmediate(() => {
-         fs.appendFileSync(process.env.RECORD, JSON.stringify({stopped:true, signal})+'\n');
-@@ -26,13 +42,13 @@ if (args.includes('doctor')) {
-       }));
-     }
-     setInterval(() => {}, 1000);
--    process.kill(process.ppid, process.env.INTERRUPT_DOCTOR);
--  } else process.exit(Number(process.env.DOCTOR_EXIT || 0));
++    for (const signal of ['SIGTERM', 'SIGINT']) {
++      process.on(signal, () => setImmediate(() => {
++        fs.appendFileSync(process.env.RECORD, JSON.stringify({stopped:true, signal})+'\n');
++        process.exit(0);
++      }));
++    }
++    setInterval(() => {}, 1000);
 +    process.kill(process.ppid, interrupt);
 +  } else process.exit(Number(args.includes('doctor') ? process.env.DOCTOR_EXIT || 0 : process.env.INSTALL_EXIT || 0));
- }
++}
  `;
    fs.writeFileSync(path.join(root, "openclaw.mjs"), cli, { mode: 0o755 });
    fs.writeFileSync(path.join(root, "dist/index.js"), cli);
@@ -3877,7 +4070,7 @@ index 0ce0d97..abb84a1 100644
    const record = path.join(root, "calls.jsonl");
    const runCommand = (argv: string[], env: Record<string, string> = {}) =>
      command.run(process.execPath, [path.join(root, "docker-entrypoint.mjs"), ...argv], {
-@@ -57,10 +73,381 @@ if (args.includes('doctor')) {
+@@ -45,15 +73,395 @@ fs.appendFileSync(process.env.RECORD, JSON.stringify({args})+'\n');
      runCommand,
      run: (args: string[], env: Record<string, string> = {}) =>
        runCommand([process.execPath, ...args], env),
@@ -4085,7 +4278,11 @@ index 0ce0d97..abb84a1 100644
 +    }
 +  });
 +
-+  it.for([
+   it.for([
+-    { args: ["openclaw.mjs", "gateway"] },
+-    { args: ["openclaw", "gateway"], installed: true },
+-    { args: ["dist/index.js", "gateway", "--bind", "lan", "--port", "18789"] },
+-  ])("execs the command directly: $args", async ({ args, installed }, { command }) => {
 +    [
 +      "duplicate",
 +      ["--select-bundled-plugin", "alpha", "--select-bundled-plugin", "alpha", "gateway"],
@@ -4256,21 +4453,97 @@ index 0ce0d97..abb84a1 100644
 +    expect(fs.existsSync(receipt)).toBe(false);
 +  });
 +
-   it.for([
-     { args: ["openclaw.mjs", "gateway"], rootOptions: [] },
-     { args: ["openclaw", "gateway"], rootOptions: [], installed: true },
-@@ -73,6 +460,7 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
-     { args: ["openclaw.mjs", "--dev", "gateway"], rootOptions: ["--dev"] },
-     { args: ["openclaw.mjs", "gateway", "--dev"], rootOptions: [] },
-     { args: ["openclaw.mjs", "gateway", "--token", "--reset"], rootOptions: [] },
++  it.for([
++    { args: ["openclaw.mjs", "gateway"], rootOptions: [] },
++    { args: ["openclaw", "gateway"], rootOptions: [], installed: true },
++    { args: ["dist/index.js", "gateway", "--bind", "lan", "--port", "18789"], rootOptions: [] },
++    {
++      args: ["openclaw.mjs", "--profile", "demo", "gateway", "run", "--no-color"],
++      rootOptions: ["--profile", "demo", "--no-color"],
++    },
++    { args: ["openclaw.mjs", "gateway", "--profile=demo"], rootOptions: ["--profile=demo"] },
++    { args: ["openclaw.mjs", "--dev", "gateway"], rootOptions: ["--dev"] },
++    { args: ["openclaw.mjs", "gateway", "--dev"], rootOptions: [] },
++    { args: ["openclaw.mjs", "gateway", "--token", "--reset"], rootOptions: [] },
 +    { args: ["openclaw.mjs", "gateway", "--token", "--select-bundled-plugin"], rootOptions: [] },
-   ])("execs after Doctor: $args", async ({ args, rootOptions, installed }, { command }) => {
++  ])("execs after Doctor: $args", async ({ args, rootOptions, installed }, { command }) => {
      const f = fixture(command);
      if (installed) {
-@@ -168,4 +556,34 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
-       undefined,
-     ]);
+       fs.symlinkSync("openclaw.mjs", path.join(f.root, "openclaw"));
+@@ -63,7 +471,26 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
+       : await f.run(args);
+     expect(result, result.stderr).toMatchObject({ status: 0, signal: null, error: undefined });
+     const rows = f.read();
+-    expect(rows.map((row) => row.args)).toEqual([args.slice(1)]);
++    expect(rows.map((row) => row.args)).toEqual([
++      [...rootOptions, "doctor", "--fix", "--non-interactive"],
++      args.slice(1),
++    ]);
++    expect(rows[1].pid).toBe(rows[0].parentPid);
++  });
++
++  it.for(
++    [
++      ["gateway", "--help"],
++      ["--version"],
++      ["doctor", "--fix"],
++      ["gateway", "status"],
++      ["gateway", "--dev", "--reset"],
++      ["gateway", "--", "--profile", "literal"],
++    ].map((args) => ({ args })),
++  )("skips Doctor: $args", async ({ args }, { command }) => {
++    const f = fixture(command);
++    expect((await f.run(["openclaw.mjs", ...args])).status).toBe(0);
++    expect(f.read().map((row) => row.args)).toEqual([args]);
    });
+ 
+   it.for(["-0", "NAME=value"])(
+@@ -87,4 +514,76 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
+     const result = await f.runCommand(args, { PATH: `${first}:${second}` });
+     expect(result).toMatchObject({ status: 0, stdout: "unchanged", error: undefined });
+   });
++
++  it.for([
++    { signal: undefined, forwarded: undefined, status: 78 },
++    { signal: "SIGTERM", forwarded: "SIGTERM", status: 143 },
++    { signal: "SIGINT", forwarded: "SIGINT", status: 130 },
++    { signal: "SIGHUP", forwarded: "SIGTERM", status: 129 },
++    { signal: "SIGQUIT", forwarded: "SIGTERM", status: 131 },
++  ])("stops after Doctor exits $status", async ({ signal, forwarded, status }, { command }) => {
++    const f = fixture(command);
++    const env: Record<string, string> = signal
++      ? { INTERRUPT_DOCTOR: signal }
++      : { DOCTOR_EXIT: "78" };
++    expect((await f.run(["openclaw.mjs", "gateway"], env)).status).toBe(status);
++    expect(f.read().map(({ args, ...event }) => args ?? event)).toEqual([
++      ["doctor", "--fix", "--non-interactive"],
++      ...(forwarded ? [{ stopped: true, signal: forwarded }] : []),
++    ]);
++  });
++
++  it("scopes Doctor capture markers to the activation", async ({ command }) => {
++    const f = fixture(command);
++    // An inherited path never replaces the marker this container's activation owns.
++    const inherited = { OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER: "/elsewhere/marker" };
++    expect((await f.run(["openclaw.mjs", "gateway"], inherited)).status).toBe(0);
++    expect((await f.run(["openclaw.mjs", "gateway"])).status).toBe(0);
++    expect((await f.run(["openclaw.mjs", "--profile", "demo", "gateway"])).status).toBe(0);
++    const rows = f.read();
++    const markers = rows.filter((row) => row.args.includes("doctor")).map((row) => row.marker);
++    expect(markers).toHaveLength(3);
++    for (const marker of markers) {
++      expect(path.dirname(marker)).toBe(f.root);
++    }
++    expect(markers[1]).toBe(markers[0]);
++    expect(markers[2]).not.toBe(markers[0]);
++    // Doctor owns the marker; the activation adapter never creates it.
++    expect(fs.existsSync(markers[0])).toBe(false);
++    expect(rows.filter((row) => !row.args.includes("doctor")).map((row) => row.marker)).toEqual([
++      "/elsewhere/marker",
++      undefined,
++      undefined,
++    ]);
++  });
 +
 +  it("keeps Doctor's capture marker on receipt activations and skips both on routine boots", async ({
 +    command,
@@ -4303,7 +4576,7 @@ index 0ce0d97..abb84a1 100644
 +  });
  });
 diff --git a/test/vitest/vitest.cli-process-paths.mjs b/test/vitest/vitest.cli-process-paths.mjs
-index bb7243f..3b3b726 100644
+index ccad252..c11deb3 100644
 --- a/test/vitest/vitest.cli-process-paths.mjs
 +++ b/test/vitest/vitest.cli-process-paths.mjs
 @@ -14,6 +14,7 @@ export const cliProcessTestFiles = [
@@ -4313,4 +4586,4 @@ index bb7243f..3b3b726 100644
 +  "src/cli/plugins-cli.install-multiple.test.ts",
    "src/cli/acp-cli-exit.process.test.ts",
    "src/cli/agent-session-affinity.process.test.ts",
-   "src/cli/capability-local-audio-path.process.test.ts",
+   "src/cli/agent-local-rpc-cleanup.process.test.ts",

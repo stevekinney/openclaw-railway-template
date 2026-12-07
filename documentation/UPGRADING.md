@@ -30,9 +30,11 @@ An upgrade must update the runtime image and source revision together, revalidat
 
 The patch was rebased from 2026.10.5 to 2026.11.11 (source `a257c0f4`). It shrank from 180 files to 50 because upstream now owns most of the earlier work: the duplicate-scan and borrowing fixes, the preparation worker, concurrent plugin preparation, digest reuse on exact database generations, guarded small-file copies, bounded Doctor recovery retention, and healthy-maintenance metadata stability. The patch still carries the image activation receipt and `--select-bundled-plugin` adapter in `docker-entrypoint.mjs` (layered on upstream's container capture marker), ordered multi-source `plugins install`, npm caches under `XDG_CACHE_HOME`, shared dependency links, disposable execution placement, native admission custody shared across module graphs, readonly admission waiting on namespace ownership, private SQLite staging and prefetch, the retention recheck before deletion, the include-identity repair, the Codex inventory declarations, and dependency overrides for Undici (mailauth), Zod (Copilot SDK), and hono 4.13.19 with `@hono/node-server` 2.1.11 (ACP adapters; without them the acpx `npm audit` gate fails). The release image and builders moved from Debian bookworm to trixie with it. The state database schema moves from 20 to 40 and agent databases from 25 to 42, so expect a long first activation.
 
-### 2026.12.2 upgrade
+### 2026.12.3 upgrade
 
-OpenClaw 2026.12.2 advances the state database schema from 40 to 41 and agent databases from 42 to 43. Doctor applies those migrations on first activation; take and verify both backups below before merging. See the [OpenClaw 2026.12.2 release notes](https://docs.openclaw.ai/releases/2026.12.2).
+OpenClaw 2026.12.3 uses state schema 41 and agent schema 43. When upgrading from 2026.11.11, Doctor advances the state database from 40 to 41 and agent databases from 42 to 43 on first activation. Take and verify both backups below before merging. See the [OpenClaw 2026.12.3 release](https://github.com/openclaw/openclaw/releases/tag/v2026.12.3).
+
+The pinned source commit is `c690870c055d6fa0c7b421b5e95ed207b2f79704`; its codeload archive checksum is `123aed87aa59c79a70d410b5a9ea61fe5b69b32a305b37fc6b948d32126a892e`. The capture patch SHA-256 is `06806b1797076d83e5d84c57b542d7763ae335713bbedd86d9245a36c6143a07`. The companion routing patch is pinned to `stevekinney/openclaw-plugin-slack-workspace` commit `524f0c8b0d9418c856af5ab876e25203b0f5a9b0` (39 paths, SHA-256 `3a69f61e50b23db39c95e80d14e24dab5458af85596207ff3e44208eba87ac74`). The build applies the capture patch first, then the routing patch, and runs the changed source tests before building either image.
 
 **Merging to `main` deploys.** Railway builds and deploys every push to the
 branch it watches. Treat the merge of an upgrade PR as the deploy step below.
@@ -92,7 +94,7 @@ Dependabot opens a PR for new image tags weekly (`.github/dependabot.yml`), and
 updates tag and digest together. To do it by hand:
 
 ```bash
-version=2026.12.2   # example; confirm the latest stable tag first
+version=2026.12.3   # example; confirm the latest stable tag first
 docker buildx imagetools inspect "ghcr.io/openclaw/openclaw:$version" --format '{{json .Manifest}}' | jq -r .digest
 # edit Dockerfile: FROM ghcr.io/openclaw/openclaw:<version>@sha256:<digest>
 ```

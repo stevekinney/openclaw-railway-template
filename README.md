@@ -17,7 +17,7 @@ with Railway Infrastructure as Code (`.railway/railway.ts`).
 
 ## How it works
 
-- **OpenClaw 2026.12.2**, the official image pinned by digest. Upgrading OpenClaw
+- **OpenClaw 2026.12.3**, the official image pinned by digest. Upgrading OpenClaw
   updates the image and matching source pins in `Dockerfile`; CI revalidates the
   patches against that release.
 - **The Gateway is the main process.** No setup server or reverse proxy. A
