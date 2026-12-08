@@ -251,7 +251,7 @@ export function verifyRuntimeMetadata(root: string, patch: string): void {
 function verifyRuntimeDependencies(root: string): void {
   const require = createRequire(join(root, "package.json"));
   assert.equal(packageVersion(require, "zod"), "4.6.7", "The host Zod dependency must include the approved security fix.");
-  assert.equal(packageVersion(require, "undici"), "8.12.3", "The host Undici dependency must include the approved security fixes.");
+  assert.equal(packageVersion(require, "undici"), "8.12.4", "The host Undici dependency must include the approved security fixes.");
   const expressRequire = createRequire(packageManifestPath(require, "express"));
   assert.equal(packageVersion(expressRequire, "qs"), "6.17.1", "The Express qs dependency must include the approved security fix.");
   assert.equal(packageVersion(expressRequire, "body-parser"), "2.4.0", "The Express body-parser dependency must include the approved security fix.");

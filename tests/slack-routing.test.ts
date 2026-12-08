@@ -26,7 +26,7 @@ function fixture(run: (root: string, patch: string, release: string) => void): v
       writeFileSync(join(root, owner, "package.json"), JSON.stringify({ name: owner, version: "1.0.0" }));
     }
     const dependencies = [
-      ["node_modules/undici", "undici", "8.12.3"],
+      ["node_modules/undici", "undici", "8.12.4"],
       ["node_modules/express", "express", "5.2.1"],
       ["node_modules/express/node_modules/body-parser", "body-parser", "2.4.0"],
       ["node_modules/express/node_modules/qs", "qs", "6.17.1"],
@@ -154,6 +154,7 @@ for (const [dependency, version, message] of [
   ["packages/markdown-core/node_modules/markdown-it", "15.0.2", /Markdown core dependency/],
   ["packages/mermaid-renderer/node_modules/dompurify", "3.4.16", /Mermaid renderer DOMPurify dependency/],
   ["node_modules/undici", "8.11.2", /host Undici dependency/],
+  ["node_modules/undici", "8.12.3", /host Undici dependency/],
   ["node_modules/express/node_modules/body-parser", "2.3.0", /Express body-parser dependency/],
 ] as const) {
   test(`rejects the vulnerable installed ${dependency} dependency`, () => {

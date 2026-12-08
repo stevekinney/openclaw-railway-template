@@ -132,8 +132,6 @@ test("no service is exposed publicly", () => {
 
 test("secrets come from Railway and are never written in the file", () => {
   assert.deepEqual(findService("openclaw").variables?.OPENCLAW_GATEWAY_TOKEN, { type: "preserve" });
-  assert.deepEqual(findService("openclaw").variables?.OPENCLAW_GATEWAY_STARTUP_TRACE, { type: "preserve" });
-  assert.deepEqual(findService("openclaw").variables?.OPENCLAW_PLUGIN_LIFECYCLE_TRACE, { type: "preserve" });
   assert.deepEqual(findService("openclaw").variables?.TS_AUTHKEY, { type: "preserve" });
   assert.deepEqual(findService("openclaw").variables?.TS_HOSTNAME, { type: "preserve" });
 });

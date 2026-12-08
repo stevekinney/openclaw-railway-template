@@ -30,6 +30,14 @@ An upgrade must update the runtime image and source revision together, revalidat
 
 The patch was rebased from 2026.10.5 to 2026.11.11 (source `a257c0f4`). It shrank from 180 files to 50 because upstream now owns most of the earlier work: the duplicate-scan and borrowing fixes, the preparation worker, concurrent plugin preparation, digest reuse on exact database generations, guarded small-file copies, bounded Doctor recovery retention, and healthy-maintenance metadata stability. The patch still carries the image activation receipt and `--select-bundled-plugin` adapter in `docker-entrypoint.mjs` (layered on upstream's container capture marker), ordered multi-source `plugins install`, npm caches under `XDG_CACHE_HOME`, shared dependency links, disposable execution placement, native admission custody shared across module graphs, readonly admission waiting on namespace ownership, private SQLite staging and prefetch, the retention recheck before deletion, the include-identity repair, the Codex inventory declarations, and dependency overrides for Undici (mailauth), Zod (Copilot SDK), and hono 4.13.19 with `@hono/node-server` 2.1.11 (ACP adapters; without them the acpx `npm audit` gate fails). The release image and builders moved from Debian bookworm to trixie with it. The state database schema moves from 20 to 40 and agent databases from 25 to 42, so expect a long first activation.
 
+### 2026.12.3 upgrade
+
+OpenClaw 2026.12.3 uses state schema 41 and agent schema 43. When upgrading from 2026.11.11, Doctor advances the state database from 40 to 41 and agent databases from 42 to 43 on first activation. Take and verify both backups below before merging. See the [OpenClaw 2026.12.3 release](https://github.com/openclaw/openclaw/releases/tag/v2026.12.3).
+
+Upstream 2026.12.3 removed `getCommandOptionsWithRootOptions` from `cli-root-options.mjs`, which the patched `docker-entrypoint.mjs` uses to separate root options from `gateway run` options. The capture patch restores that function and its type declaration, so it now touches 52 files. It also overrides `cross-spawn` to 7.1.2 in `pnpm-workspace.yaml` and `pnpm-lock.yaml`: the ACP adapters pulled in 7.0.6, which the image's `npm audit` gate rejects (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f).
+
+The pinned source commit is `c690870c055d6fa0c7b421b5e95ed207b2f79704`; its codeload archive checksum is `123aed87aa59c79a70d410b5a9ea61fe5b69b32a305b37fc6b948d32126a892e`. The complete capture patch SHA-256 is `ca31c9cb1c10cb8756e9832a668bc74dc802ff29f596409fb6e1e278b6ddbbaa`. The companion routing patch is pinned to `stevekinney/openclaw-plugin-slack-workspace` commit `c957fdd99332f16c7e1e55eb4e2da66e391914a9` (66 paths, SHA-256 `4bd8de775ec5965acc2e4ea6b10f4f0911edfc6b3bd56a0ecb03ed32df0bdb4d`). The build applies the capture patch first, then the routing patch, and runs the changed source tests before building either image, including the regression that interaction routing events retain their Slack channel discriminator.
+
 **Merging to `main` deploys.** Railway builds and deploys every push to the
 branch it watches. Treat the merge of an upgrade PR as the deploy step below.
 
@@ -88,7 +96,7 @@ Dependabot opens a PR for new image tags weekly (`.github/dependabot.yml`), and
 updates tag and digest together. To do it by hand:
 
 ```bash
-version=2026.9.9   # example
+version=2026.12.3   # example; confirm the latest stable tag first
 docker buildx imagetools inspect "ghcr.io/openclaw/openclaw:$version" --format '{{json .Manifest}}' | jq -r .digest
 # edit Dockerfile: FROM ghcr.io/openclaw/openclaw:<version>@sha256:<digest>
 ```

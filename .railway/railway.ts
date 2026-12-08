@@ -98,8 +98,6 @@ export default defineRailway(() => {
       // editor exposes the health path without a timeout field.
       RAILWAY_HEALTHCHECK_TIMEOUT_SEC: "600",
       OPENCLAW_GATEWAY_TOKEN: preserve(),
-      OPENCLAW_GATEWAY_STARTUP_TRACE: preserve(),
-      OPENCLAW_PLUGIN_LIFECYCLE_TRACE: preserve(),
       // Used once, to log the container in to your tailnet on first boot.
       TS_AUTHKEY: preserve(),
       TS_HOSTNAME: preserve(),

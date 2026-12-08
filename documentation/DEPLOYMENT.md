@@ -333,7 +333,7 @@ reported `gateway.probe_failed` on every 2026.9.8 install
 
 | Check | Command | Expected |
 | --- | --- | --- |
-| Version | `railway ssh --service openclaw -- openclaw --version` | `OpenClaw 2026.11.11` |
+| Version | `railway ssh --service openclaw -- openclaw --version` | `OpenClaw 2026.12.3` |
 | Gateway health | `railway ssh --service openclaw -- openclaw health` | OK |
 | Deep readiness | `curl -fsS https://<machine-name>.<tailnet>.ts.net/readyz` (tailnet device) | `{"ready":true}` |
 | No public exposure | Railway dashboard → `openclaw` → Settings → Networking | no domains, no TCP proxy |

@@ -1,27 +1,100 @@
+diff --git a/cli-root-options.d.mts b/cli-root-options.d.mts
+index f47d84546..fde7e1cd4 100644
+--- a/cli-root-options.d.mts
++++ b/cli-root-options.d.mts
+@@ -27,6 +27,10 @@ export function getCommandPositionalsWithRootOptions(
+   argv: readonly string[],
+   options: CommandPositionalsParseOptions,
+ ): string[] | null;
++export function getCommandOptionsWithRootOptions(
++  argv: readonly string[],
++  options: Omit<CommandPositionalsParseOptions, "maxPositionals">,
++): { rootOptions: string[]; commandOptions: string[] } | null;
+ export function getCommandArgsWithRootOptions(
+   argv: readonly string[],
+   options: Omit<CommandPositionalsParseOptions, "maxPositionals">,
+diff --git a/cli-root-options.mjs b/cli-root-options.mjs
+index f603854ce..52bc3e933 100644
+--- a/cli-root-options.mjs
++++ b/cli-root-options.mjs
+@@ -146,11 +146,18 @@ export function getCommandArgsWithRootOptions(argv, options) {
+   return parseCommandArgsWithRootOptions(argv, options, true);
+ }
+ 
+-function parseCommandArgsWithRootOptions(argv, options, returnTail) {
++/** Keep option roles intact when another command must use the same root selectors. */
++export function getCommandOptionsWithRootOptions(argv, options) {
++  return parseCommandArgsWithRootOptions(argv, options, false, true);
++}
++
++function parseCommandArgsWithRootOptions(argv, options, returnTail, returnOptions = false) {
+   const args = argv.slice(2);
+   const booleanFlags = new Set(options.booleanFlags ?? []);
+   const valueFlags = new Set(options.valueFlags ?? []);
+   const positionals = [];
++  const rootOptions = [];
++  const commandOptions = [];
+   let commandIndex = 0;
+   let literal = false;
+ 
+@@ -172,6 +179,9 @@ function parseCommandArgsWithRootOptions(argv, options, returnTail) {
+         ? consumeRootCommandOptionToken(args, index)
+         : consumeRootOptionToken(args, index);
+     if (rootConsumed > 0) {
++      // Gateway's post-command --dev bootstraps its workspace, not a root profile.
++      const destination = commandIndex > 0 && booleanFlags.has(arg) ? commandOptions : rootOptions;
++      destination.push(...args.slice(index, index + rootConsumed));
+       index += rootConsumed - 1;
+       continue;
+     }
+@@ -186,6 +196,7 @@ function parseCommandArgsWithRootOptions(argv, options, returnTail) {
+       if (optionConsumed === 0 || commandIndex === 0) {
+         return null;
+       }
++      commandOptions.push(arg);
+       index += optionConsumed - 1;
+       continue;
+     }
+@@ -202,10 +213,14 @@ function parseCommandArgsWithRootOptions(argv, options, returnTail) {
+       continue;
+     }
+     positionals.push(arg);
+-    if (positionals.length === options.maxPositionals) {
++    if (!returnOptions && positionals.length === options.maxPositionals) {
+       return positionals;
+     }
+   }
+ 
+-  return commandIndex < options.commandPath.length ? null : positionals;
++  return commandIndex < options.commandPath.length
++    ? null
++    : returnOptions
++      ? { rootOptions, commandOptions }
++      : positionals;
+ }
 diff --git a/docker-entrypoint.mjs b/docker-entrypoint.mjs
-index 741db63..e2feb30 100644
+index c191e5cd5..e2feb30e3 100644
 --- a/docker-entrypoint.mjs
 +++ b/docker-entrypoint.mjs
-@@ -1,11 +1,14 @@
- // Image activation owns unattended retained-volume repair; ordinary CLI startup only admits state.
- import { spawn } from "node:child_process";
--import { createHash } from "node:crypto";
+@@ -1,7 +1,66 @@
++// Image activation owns unattended retained-volume repair; ordinary CLI startup only admits state.
++import { spawn } from "node:child_process";
 +import { createHash, randomUUID } from "node:crypto";
  import fs from "node:fs";
- import os from "node:os";
++import os from "node:os";
  import path from "node:path";
- import { fileURLToPath } from "node:url";
--import { getCommandOptionsWithRootOptions } from "./cli-root-options.mjs";
++import { fileURLToPath } from "node:url";
 +import {
 +  consumeRootCommandOptionToken,
 +  getCommandOptionsWithRootOptions,
 +} from "./cli-root-options.mjs";
- import {
-   GATEWAY_RUN_BOOLEAN_FLAGS,
-   GATEWAY_RUN_VALUE_FLAGS,
-@@ -14,6 +17,50 @@ import {
++import {
++  GATEWAY_RUN_BOOLEAN_FLAGS,
++  GATEWAY_RUN_VALUE_FLAGS,
++  isForegroundGatewayRunArgv,
++} from "./gateway-run-argv.mjs";
  
- const root = path.dirname(fileURLToPath(import.meta.url));
++const root = path.dirname(fileURLToPath(import.meta.url));
  const command = process.argv.slice(2);
 +const bundledPluginIdPattern = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u;
 +
@@ -70,37 +143,47 @@ index 741db63..e2feb30 100644
  
  function executable(name) {
    const candidates = name.includes(path.sep)
-@@ -36,11 +83,12 @@ function gatewayInvocation(program) {
-   if (!command.length) {
-     throw new Error("Docker entrypoint requires a command");
-   }
+@@ -20,19 +79,345 @@ function executable(name) {
+   return undefined;
+ }
+ 
+-function activate() {
++function gatewayInvocation(program) {
++  if (!command.length) {
++    throw new Error("Docker entrypoint requires a command");
++  }
 +  const selection = selectedBundledPluginIds(command);
-   let argv;
-   if (program === fs.realpathSync(process.execPath) && command[1]) {
-     let entry;
-     try {
--      entry = fs.realpathSync(command[1]);
++  let argv;
++  if (program === fs.realpathSync(process.execPath) && command[1]) {
++    let entry;
++    try {
 +      entry = fs.realpathSync(selection.cleaned[1]);
-     } catch {
-       return undefined;
-     }
-@@ -51,9 +99,9 @@ function gatewayInvocation(program) {
-     ) {
-       return undefined;
-     }
--    argv = [process.execPath, entry, ...command.slice(2)];
++    } catch {
++      return undefined;
++    }
++    if (
++      !["openclaw.mjs", "dist/index.js", "dist/entry.js", "dist/entry.mjs"].some(
++        (file) => entry === path.join(root, file),
++      )
++    ) {
++      return undefined;
++    }
 +    argv = [process.execPath, entry, ...selection.cleaned.slice(2)];
-   } else if (program === path.join(root, "openclaw.mjs")) {
--    argv = [process.execPath, program, ...command.slice(1)];
++  } else if (program === path.join(root, "openclaw.mjs")) {
 +    argv = [process.execPath, program, ...selection.cleaned.slice(1)];
-   } else {
-     return undefined;
-   }
-@@ -67,7 +115,172 @@ function gatewayInvocation(program) {
-     mode: "command-path",
-   });
-   // Reset owns deletion before initialization; do not migrate state it will discard.
--  return options && !options.commandOptions.includes("--reset") ? options : undefined;
++  } else {
++    return undefined;
++  }
++  if (!isForegroundGatewayRunArgv(argv)) {
++    return undefined;
++  }
++  const options = getCommandOptionsWithRootOptions(argv, {
++    commandPath: ["gateway"],
++    booleanFlags: [...GATEWAY_RUN_BOOLEAN_FLAGS],
++    valueFlags: [...GATEWAY_RUN_VALUE_FLAGS],
++    mode: "command-path",
++  });
++  // Reset owns deletion before initialization; do not migrate state it will discard.
 +  return options && !options.commandOptions.includes("--reset")
 +    ? { ...options, command: selection.cleaned, selectedPlugins: selection.selectors }
 +    : undefined;
@@ -267,19 +350,35 @@ index 741db63..e2feb30 100644
 +  } finally {
 +    fs.rmSync(temporary, { force: true });
 +  }
- }
- 
- // Doctor owns this marker: it skips its full pre-repair capture while the marker
-@@ -91,8 +304,19 @@ async function activate() {
++}
++
++// Doctor owns this marker: it skips its full pre-repair capture while the marker
++// exists and creates it only after a capture is sealed. A container keeps its
++// image, environment, and mounts across stop/start, and its writable layer survives
++// them, so a new image or recreated container starts without the marker.
++const ACTIVATION_MARKER_ENV = "OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER";
++
++function activationMarker(rootOptions) {
++  const key = createHash("sha256")
++    .update(JSON.stringify([root, rootOptions]))
++    .digest("hex")
++    .slice(0, 32);
++  return path.join(os.tmpdir(), `openclaw-image-activation-${process.getuid?.() ?? "user"}-${key}`);
++}
++
++async function activate() {
+   const program = command[0] && executable(command[0]);
+   if (!program) {
+     console.error("OpenClaw container activation command was not found");
      process.exitCode = 127;
      return;
    }
 +  const selection = selectedBundledPluginIds(command);
-   const invocation = gatewayInvocation(program);
++  const invocation = gatewayInvocation(program);
 +  if (selection.selectors.length && !invocation) {
 +    throw new Error("--select-bundled-plugin requires a foreground Gateway command");
 +  }
-   if (invocation) {
++  if (invocation) {
 +    // Validate every selected bundle before any child can mutate state.
 +    validateSelectedBundles(invocation.selectedPlugins);
 +  }
@@ -287,13 +386,18 @@ index 741db63..e2feb30 100644
 +  // and state location already completed Doctor; Gateway state admission owns the boot.
 +  const activation = invocation && imageActivation(invocation);
 +  if (invocation && !activationCompleted(activation)) {
-     let interrupted;
-     let child;
-     const listeners = new Map();
-@@ -105,36 +329,76 @@ async function activate() {
-       process.on(signal, listener);
-       listeners.set(signal, listener);
-     }
++    let interrupted;
++    let child;
++    const listeners = new Map();
++    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
++      const listener = () => {
++        interrupted ??= signal;
++        // Doctor's maintenance barriers own INT/TERM; HUP/QUIT must use that drain too.
++        child?.kill(signal === "SIGHUP" || signal === "SIGQUIT" ? "SIGTERM" : signal);
++      };
++      process.on(signal, listener);
++      listeners.set(signal, listener);
++    }
 +    const runChild = (args, env) =>
 +      new Promise((resolve, reject) => {
 +        if (interrupted) {
@@ -326,33 +430,12 @@ index 741db63..e2feb30 100644
 +      }
 +      return false;
 +    };
-     const env = {
-       ...process.env,
-       [ACTIVATION_MARKER_ENV]: activationMarker(invocation.rootOptions),
-     };
++    const env = {
++      ...process.env,
++      [ACTIVATION_MARKER_ENV]: activationMarker(invocation.rootOptions),
++    };
 +    const doctor = [...invocation.rootOptions, "doctor", "--fix", "--non-interactive"];
-     try {
--      child = spawn(
--        process.execPath,
--        [
--          path.join(root, "openclaw.mjs"),
--          ...invocation.rootOptions,
--          "doctor",
--          "--fix",
--          "--non-interactive",
--        ],
--        { stdio: "inherit", env },
--      );
--      /** @type {Error | undefined} */
--      let failure;
--      child.on("error", (error) => {
--        failure = error;
--      });
--      const outcome = await new Promise((resolve) => {
--        child.once("close", (code, signal) => resolve({ code, signal }));
--      });
--      if (failure) {
--        throw failure;
++    try {
 +      if (invocation.selectedPlugins.length) {
 +        // Plugin installation refuses a config that needs migration, such as keys a
 +        // newer release retired. Doctor repairs that config first, so an existing
@@ -382,33 +465,35 @@ index 741db63..e2feb30 100644
 +        if (failed(installed)) {
 +          return;
 +        }
-       }
--      const signal = interrupted ?? outcome.signal;
--      if (signal || outcome.code !== 0) {
--        process.exitCode = signal ? 128 + os.constants.signals[signal] : (outcome.code ?? 1);
++      }
 +      const repaired = await runChild(doctor, env);
 +      if (failed(repaired)) {
-         return;
-       }
-     } finally {
-@@ -142,9 +406,14 @@ async function activate() {
-         process.off(signal, listener);
-       }
-     }
++        return;
++      }
++    } finally {
++      for (const [signal, listener] of listeners) {
++        process.off(signal, listener);
++      }
++    }
 +    // Record only after Doctor succeeded; a failed or interrupted run never stamps activation.
 +    recordActivation(activation);
 +    console.log("OpenClaw image activation: Doctor completed successfully");
 +  } else if (invocation) {
 +    console.log("OpenClaw image activation unchanged: continuing to Gateway state admission");
-   }
++  }
    // Replace the adapter so tini continues to supervise the original command directly.
 -  process.execve(program, command, process.env);
 +  process.execve(program, invocation?.command ?? command, process.env);
  }
  
  try {
+-  activate();
++  await activate();
+ } catch (error) {
+   console.error(
+     `OpenClaw container activation failed: ${error instanceof Error ? error.message : String(error)}`,
 diff --git a/extensions/codex/doctor-contract-api.cold.test.ts b/extensions/codex/doctor-contract-api.cold.test.ts
-index d4bff2c..b3271d9 100644
+index d4bff2ccb..b3271d981 100644
 --- a/extensions/codex/doctor-contract-api.cold.test.ts
 +++ b/extensions/codex/doctor-contract-api.cold.test.ts
 @@ -87,3 +87,53 @@ it("detects Codex legacy state without loading session storage", async () => {
@@ -466,7 +551,7 @@ index d4bff2c..b3271d9 100644
 +  }
 +});
 diff --git a/extensions/codex/session-history-worker-runtime.test.ts b/extensions/codex/session-history-worker-runtime.test.ts
-index 3ec7b65..a176fb0 100644
+index 3ec7b65b9..a176fb052 100644
 --- a/extensions/codex/session-history-worker-runtime.test.ts
 +++ b/extensions/codex/session-history-worker-runtime.test.ts
 @@ -91,3 +91,34 @@ it("resolves marker-only history through unbound memory routing without host SQL
@@ -505,7 +590,7 @@ index 3ec7b65..a176fb0 100644
 +  });
 +});
 diff --git a/extensions/codex/src/migration/session-binding-orphans.ts b/extensions/codex/src/migration/session-binding-orphans.ts
-index a44f717..72fa3c0 100644
+index a44f71767..72fa3c02b 100644
 --- a/extensions/codex/src/migration/session-binding-orphans.ts
 +++ b/extensions/codex/src/migration/session-binding-orphans.ts
 @@ -1,4 +1,5 @@
@@ -529,13 +614,13 @@ index a44f717..72fa3c0 100644
      for await (const _ of iterateOrphanBindingPages(params)) {
        return { preview: ["- Codex app-server bindings: remove orphaned session ownership"] };
 diff --git a/extensions/codex/src/migration/session-binding-sidecars.ts b/extensions/codex/src/migration/session-binding-sidecars.ts
-index a38339c..21e3c4f 100644
+index a38339c8c..21e3c4fb3 100644
 --- a/extensions/codex/src/migration/session-binding-sidecars.ts
 +++ b/extensions/codex/src/migration/session-binding-sidecars.ts
 @@ -581,9 +581,24 @@ async function readDirectoryEntries(directory: string) {
    }
  }
-
+ 
 +/**
 + * Declare exactly what this migration reads for ownership or may modify: each legacy
 + * sidecar, each session index, and the shared SQLite plugin-state database. Read-only
@@ -557,11 +642,11 @@ index a38339c..21e3c4f 100644
 +  resources.set(path.join(params.stateDir, "state", "openclaw.sqlite"), "sqlite");
 +  return [...resources].map(([resourcePath, kind]) => ({ path: resourcePath, kind }));
  }
-
+ 
  export async function detectLegacySessionBindingSidecars(params: MigrationParams) {
 diff --git a/extensions/codex/worker-entry-contract.test.ts b/extensions/codex/worker-entry-contract.test.ts
 new file mode 100644
-index 0000000..40e94ac
+index 000000000..40e94acb1
 --- /dev/null
 +++ b/extensions/codex/worker-entry-contract.test.ts
 @@ -0,0 +1,21 @@
@@ -587,19 +672,13 @@ index 0000000..40e94ac
 +  });
 +});
 diff --git a/packages/worker-runtime/src/worker-task-server.test.ts b/packages/worker-runtime/src/worker-task-server.test.ts
-index f817b0e..ee67d96 100644
+index 284f1b20c..e7b2b0fa2 100644
 --- a/packages/worker-runtime/src/worker-task-server.test.ts
 +++ b/packages/worker-runtime/src/worker-task-server.test.ts
-@@ -1,4 +1,5 @@
- import { EventEmitter, once } from "node:events";
-+import { setImmediate as nextTurn } from "node:timers/promises";
- import { MessageChannel } from "node:worker_threads";
- import { afterEach, expect, it, vi } from "vitest";
- import {
-@@ -210,3 +211,115 @@ it("preserves transferred results, failures, and resource ordering for synchrono
+@@ -278,3 +278,115 @@ it.each([false, true])(
      }
-   }
- });
+   },
+ );
 +
 +function replyHost() {
 +  return {
@@ -608,6 +687,10 @@ index f817b0e..ee67d96 100644
 +    installTaskContext: vi.fn(),
 +    onIdle: vi.fn(),
 +  };
++}
++
++function nextTurn() {
++  return new Promise<void>((resolve) => setImmediate(resolve));
 +}
 +
 +async function settleTurns() {
@@ -713,60 +796,46 @@ index f817b0e..ee67d96 100644
 +  );
 +});
 diff --git a/packages/worker-runtime/src/worker-task-server.ts b/packages/worker-runtime/src/worker-task-server.ts
-index 7fc90d7..bd3b040 100644
+index fedfa8725..fbeaa406c 100644
 --- a/packages/worker-runtime/src/worker-task-server.ts
 +++ b/packages/worker-runtime/src/worker-task-server.ts
-@@ -77,6 +77,8 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
-     encodeResourceError?: (error: unknown) => unknown;
-     /** Unknown native state cannot publish a reusable task failure before isolate exit. */
-     retireOnError?: boolean;
-+    /** Wake a synchronous consumer only after its reply or resource receipt is queued. */
-+    onReplySent?: () => void;
-   },
-   host: WorkerTaskServerHost<TaskContext>,
- ): void {
-@@ -127,7 +129,11 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
+@@ -131,9 +131,13 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
    };
    const finish = () => {
      if (!retiring) {
--      host.onIdle();
+-      // Admitted cleanup may still retain resources after the task reply.
+-      if (pendingResourceClosures === 0) {
+-        host.onIdle();
 +      try {
 +        options.onReplySent?.();
 +      } finally {
-+        host.onIdle();
-+      }
++        // Admitted cleanup may still retain resources after the task reply.
++        if (pendingResourceClosures === 0) {
++          host.onIdle();
++        }
+       }
        return;
      }
-     // Queued resource receipts depend on execution. Join them after returning,
-@@ -214,8 +220,12 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
+@@ -225,8 +229,12 @@ export function serveOwnedWorkerTasks<Output, TaskContext, Input = unknown>(
            .finally(() => {
              receipt.close();
              pendingResourceClosures--;
--            if (!active && !retiring) {
+-            if (!active && !retiring && pendingResourceClosures === 0) {
 -              host.onIdle();
 +            try {
 +              options.onReplySent?.();
 +            } finally {
-+              if (!active && !retiring) {
++              if (!active && !retiring && pendingResourceClosures === 0) {
 +                host.onIdle();
 +              }
              }
            });
          return;
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index feb9d6a..baa4195 100644
+index 731aca892..1ede6424a 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -163,6 +163,8 @@ settings:
-   excludeLinksFromLockfile: false
-
- overrides:
-+  undici@>=8.0.0 <8.12.3: 8.12.3
-+  '@github/copilot-sdk@1.0.25>zod': 4.6.7
-   '@lancedb/lancedb>@huggingface/transformers': '-'
-   baileys>sharp: '-'
-   baileys>audio-decode: 3.12.0
-@@ -179,7 +181,8 @@ overrides:
+@@ -180,8 +180,10 @@ overrides:
    '@aws-sdk/core': 3.979.1
    '@aws-sdk/credential-provider-node': 3.972.92
    '@aws-sdk/xml-builder': 3.972.42
@@ -774,71 +843,14 @@ index feb9d6a..baa4195 100644
 +  '@hono/node-server': 2.1.11
 +  hono: 4.13.19
    axios: 1.21.0
++  cross-spawn: 7.1.2
    fast-uri: 4.2.3
    follow-redirects: 1.16.2
-@@ -4386,49 +4389,58 @@ packages:
-     resolution: {integrity: sha512-pNjCd0q8femu8zRtt96+i8peDHARkJhkf494CsmZhtDJCOg8+RA9VoqJch4GlgOx4qGNH6mF5x5o3k/Ub/O6XA==}
-     cpu: [arm64]
-     os: [darwin]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-darwin-x64@1.0.25':
-     resolution: {integrity: sha512-xg3m86m4D72tNOVlfnCZ60/QHhlJ+iXlZ+Ms33vCVhGyT1DOLbdoTOgdyuPuWVAmE5IUvDv2DDNvZgg/ZgKDmQ==}
-     cpu: [x64]
-     os: [darwin]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-linux-arm64@1.0.25':
-     resolution: {integrity: sha512-vh5o1qD+w4LwyCb9O6gId+f9xR4LThyNnzzLrfBA5c8cMidhV2qljHJR+pXGu2fT+IWQJlC9wZadQhcbRcO8wg==}
-     cpu: [arm64]
-     os: [linux]
-     libc: [glibc]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-linux-x64@1.0.25':
-     resolution: {integrity: sha512-36Tv2Xs18zMnKDXB5YkfL0s0vZPkdu/lKHa1wYLwicHj/u4TIvr7/ogGsiya8PoqSlKEG8ar+ALokRkX8zYMEg==}
-     cpu: [x64]
-     os: [linux]
-     libc: [glibc]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-linuxmusl-arm64@1.0.25':
-     resolution: {integrity: sha512-f7lFJM4j6mDlxtdmDw0pP+TXHHnpJr5pwuwRkcpAJDLwtKiWaMVKeCUpfKGabEakfbOt4wCZwl0B4s69tsrYtA==}
-     cpu: [arm64]
-     os: [linux]
-     libc: [musl]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-linuxmusl-x64@1.0.25':
-     resolution: {integrity: sha512-EuuYYmJ/2Y6Du+QwIMqMHHr9WllMWwwa6pHNuacveVOGR6JsxB4CoYUnCU5q8c6ZK1uyqvbv+T0BctLHMjXbBw==}
-     cpu: [x64]
-     os: [linux]
-     libc: [musl]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-win32-arm64@1.0.25':
-     resolution: {integrity: sha512-nYdOLwLkAjFRhqQgkj/GLF0AWWVxBVL1BfN6ZyuOsjBngVKIxPRXTPIW7Gpo+GpVYju27Mmwy1Zrvo8HEsT31A==}
-     cpu: [arm64]
-     os: [win32]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk-win32-x64@1.0.25':
-     resolution: {integrity: sha512-7QsDyxBysOIuMnih9hYsCA5sRPpH4DC80yIjutsSN80iCmZxqz0YH61fI1oAq4dv+suRO7SBQcI3WKWAuw51Ow==}
-     cpu: [x64]
-     os: [win32]
-+    deprecated: 'Legacy platform dependency. Migrate the parent SDK to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@github/copilot-sdk@1.0.25':
-     resolution: {integrity: sha512-TtN0wKSTPu/EQklRa525UmsjzFO3tg4lHN2x+DCNTMElVUwkUEV1XFlH8atqel/1oaFud3XWPVDtqNw90molDg==}
-     engines: {node: ^20.19.0 || >=22.12.0}
-+    deprecated: 'Deprecated: migrate to @microsoft/copilot-sdk. Migration docs: https://github.com/microsoft/copilot-sdk/blob/main/docs/v2-breaking-changes.md'
-
-   '@google/genai@2.32.0':
-     resolution: {integrity: sha512-60c79uXpR0a47bmGqDxbXEBuQUalNmwo5mx5kqb91jIW4FoqpsLSt86DeVhRhtH5+s/16Wqxt3sXzFQn2U1OHQ==}
-@@ -4487,11 +4499,11 @@ packages:
+   defu: 6.1.7
+@@ -4496,11 +4498,11 @@ packages:
      resolution: {integrity: sha512-84/0u0kqKy4qcKupIDaTtbkmk+3qFDuMzxTC0NPfVlHcUT+jHGdP+QCqwEw94/GJxRezDeBLwxaclkBZgCdeUg==}
      hasBin: true
-
+ 
 -  '@hono/node-server@2.1.5':
 -    resolution: {integrity: sha512-MgP/I06GdvsilDspMk/qmRzpk8LOUStP6jFAbSRi40W09DhoyUn+Mj7eyKICPqeYKybOjVFLVIAQzvu1bfIa7Q==}
 +  '@hono/node-server@2.1.11':
@@ -847,122 +859,90 @@ index feb9d6a..baa4195 100644
      peerDependencies:
 -      hono: ^4 || ^5.0.0-0
 +      hono: 4.13.19
-
+ 
    '@huggingface/tokenizers@0.2.0':
      resolution: {integrity: sha512-LidMHe1FpcSYH4vcSjXooda34pC0M8m1gmDOv7SQi6Iv+ib1zX7J3sHBCC9/3FPCkn2k1b55FneVqMRxrr99pg==}
-@@ -5370,7 +5382,7 @@ packages:
+@@ -5457,7 +5459,7 @@ packages:
      resolution: {integrity: sha512-sD4iLgOdRu6H1jMtRpFAb+fzJrrrM5WO/ojX+vNtR+si9WLuxWKFNjluBTTK6ea75x4BAAoswCF5YGUZKqW3vQ==}
      engines: {node: '>=22.19.0'}
      peerDependencies:
 -      undici: '>=8.5.0 <9'
-+      undici: 8.12.3
-
-   '@openclaw/uirouter@0.1.2':
-     resolution: {integrity: sha512-m2FOEvUfXXIrHa5VFJBV/1CtQt1NkvE9duGvURvExUCizryRGqSLlZdYvV+cXQqV4No4UPWhz2F5H+iNFNSljg==}
-@@ -6400,7 +6412,7 @@ packages:
++      undici: 8.12.4
+ 
+   '@openclaw/uirouter@0.1.3':
+     resolution: {integrity: sha512-mtn3bIR/SK4xWJQ4KkFw0tq0ZEb5AWOJ0bTNpfDJxM2edEowUbdfLFDOptGoUsrw1mgcSPvcYMtBRESfEDYZPQ==}
+@@ -6487,7 +6489,7 @@ packages:
      resolution: {integrity: sha512-F9T+FKbtsYRKV23X8l6WW1fx7ncqsMufg+HLA4ffHf/MvZSCvPunFw576ekmY0Q03kgTAIByTKDJxnM+wn1okg==}
      engines: {node: '>=20', npm: '>=9.6.4'}
      peerDependencies:
 -      undici: ^7.0.0 || ^8.0.0
-+      undici: 8.12.3
-
++      undici: 8.12.4
+ 
    '@slack/types@3.3.0':
      resolution: {integrity: sha512-11r2kM9Zy/UlaV6OwPibZueVlyNJ5xtHEHK/iYDnPLyhQcxRtsifNAwNhJ1Lm0nszW4jrWCHThXCHCNJC/hvqg==}
-@@ -7391,6 +7403,7 @@ packages:
-   audio-decode@3.12.0:
-     resolution: {integrity: sha512-IUI5OJ82TGAwdE+WcE2guYUlvZV8vVuU4f9UMW6L6X3zc9JOt8f4/VJzSgEnzs39cxZnwl06iPZNIs3y898XKQ==}
-     engines: {node: '>=18'}
-+    deprecated: 'Deprecated: use @audio/decode (npm i @audio/decode). What changed: https://github.com/audiojs/decode/releases'
-
-   audio-type@2.8.0:
-     resolution: {integrity: sha512-11GuSvJedvhjc7/6JaCHVndKcapelof4jicOTcM6Sn6j+YyZBnd4+7YnQBEJgwAzJ5Ts4yIv8Vfdt8P7/XaNeQ==}
-@@ -8427,8 +8440,8 @@ packages:
+@@ -7796,8 +7798,8 @@ packages:
+     resolution: {integrity: sha512-ixNtAJndqh173VQ4KodSdJEI6nuioBWI0V1ITNKhZZsO0pEMoDxz539T4FTTbSZ/xIOSuDnzxLVRqBVSvPNE2g==}
+     engines: {node: '>=18.0'}
+ 
+-  cross-spawn@7.0.6:
+-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
++  cross-spawn@7.1.2:
++    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
+     engines: {node: '>= 8'}
+ 
+   crypt@0.0.2:
+@@ -8515,8 +8517,8 @@ packages:
      resolution: {integrity: sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg==}
      engines: {node: '>=12.0.0'}
-
+ 
 -  hono@4.13.13:
 -    resolution: {integrity: sha512-CQ46U0ZkAGmbT/4UxdzzGJpacP2IeKgY4a5/tOI9AABbpOMfK739wfDXmv1usCk+3RkKj1hQy4/fjhiwa2xlrA==}
 +  hono@4.13.19:
 +    resolution: {integrity: sha512-KmXvQAXwcAHV+muzbIwoJ23niEB5nMoDVr9WcRkU8mvjUECm/1+7v4Jgp7P7a+H6MLFrh+vXrGonGrGS+RQfkA==}
      engines: {node: '>=16.9.0'}
-
+ 
    hookable@6.1.2:
-@@ -9624,7 +9637,7 @@ packages:
+@@ -9715,7 +9717,7 @@ packages:
        '@smithy/hash-node': '>=4.3.0 <5'
        '@smithy/signature-v4': '>=5.4.0 <6'
        google-auth-library: '>=9.15.1 <12'
 -      undici: '>=5 <9'
-+      undici: 8.12.3
++      undici: 8.12.4
        ws: ^8.21.0
        zod: ^3.25 || ^4.0
      peerDependenciesMeta:
-@@ -10734,10 +10747,6 @@ packages:
-   undici-types@8.9.0:
-     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
-
--  undici@8.11.2:
--    resolution: {integrity: sha512-u4UB2/IrKdU6lFxumHmmo1a3fCQO5tzQllRorfoRS63txhrB7xTpSn1PftwC4qEHkOaqP95fCWW4lJzwErwzhQ==}
--    engines: {node: '>=22.19.0'}
--
-   undici@8.12.3:
-     resolution: {integrity: sha512-+fdndUTwBP86cVjihTp21hZHo7d6oj1c/47XPA3lL8mM0XHs+C4EkcjmgRsFnFk2f/UONGDy9ItBItmXsLOQHw==}
-     engines: {node: '>=22.19.0'}
-@@ -11102,18 +11111,22 @@ packages:
-   yuku-ast@0.19.0:
-     resolution: {integrity: sha512-PyCsiScaelhxBGzL8dyeJkLqvRZycoh78R31Vrt/WqYrm0hMFoKwIw/X7Dx5mBKLWAMlV9I9HEyBOHnj2gZVyw==}
-     engines: {node: '>=14.18.0'}
-+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
-
-   yuku-codegen@0.19.0:
-     resolution: {integrity: sha512-uymAKHjDuaP4BEpkXC/BSLz4DUEF5oArZ5AuD3888nb2miChjWSgpPdojEJxm3pjpXkgUaCRJQyNAbnMN33wHg==}
-     engines: {node: '>=14.18.0'}
-+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
-
-   yuku-core@0.19.0:
-     resolution: {integrity: sha512-kYK9e1XdfirNhkipzW0wmMcSWcVF/CWnuugodfVYRCUwvoBefweL9HzB96OiKEhsx78V5WbUxbJqlizMX869Qg==}
-     engines: {node: '>=14.18.0'}
-+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
-
-   yuku-parser@0.19.0:
-     resolution: {integrity: sha512-XrBh9ZiQK5mJVRxZBAvD6LwRyAYrK3MFtH3+onyuxFL5hFD44EC3QOmIC1FjTj6H2MMwq46/NAI+NZxLZPZgxg==}
-     engines: {node: '>=14.18.0'}
-+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
-
-   zca-js@2.2.0:
-     resolution: {integrity: sha512-pBU0T0/uadH3Neq7yMssUmE769VVuqKhL8YD1HqQQG8e6lkwueAopNu0vhJdqiJRHZdPIEomT2FxRzauOx4pgA==}
-@@ -11127,9 +11140,6 @@ packages:
-   zod@3.25.76:
-     resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
-
--  zod@4.3.6:
--    resolution: {integrity: sha512-rftlrkhHZOcjDwkGlnUtZZkvaPHCsDATp4pGpuOOMDaTdDDXF91wuVDJoWoPsKX/3YPQ5fHuF3STjcYyKr+Qhg==}
--
-   zod@4.6.7:
-     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
-
-@@ -12580,7 +12590,7 @@ snapshots:
+@@ -11249,7 +11251,7 @@ snapshots:
      dependencies:
-       koffi: 3.2.1
-       vscode-jsonrpc: 8.2.1
--      zod: 4.3.6
-+      zod: 4.6.7
-     optionalDependencies:
-       '@github/copilot-sdk-darwin-arm64': 1.0.25
-       '@github/copilot-sdk-darwin-x64': 1.0.25
-@@ -12654,9 +12664,9 @@ snapshots:
+       '@agentclientprotocol/sdk': 2.0.2(zod@4.6.7)
+       '@openai/codex': 0.172.0
+-      cross-spawn: 7.0.6
++      cross-spawn: 7.1.2
+       diff: 9.0.0
+       open: 11.0.4
+       vscode-jsonrpc: 9.0.3
+@@ -12740,9 +12742,9 @@ snapshots:
      transitivePeerDependencies:
        - supports-color
-
+ 
 -  '@hono/node-server@2.1.5(hono@4.13.13)':
 +  '@hono/node-server@2.1.11(hono@4.13.19)':
      dependencies:
 -      hono: 4.13.13
 +      hono: 4.13.19
-
+ 
    '@huggingface/tokenizers@0.2.0': {}
-
-@@ -13165,13 +13175,13 @@ snapshots:
-
+ 
+@@ -13235,7 +13237,7 @@ snapshots:
+   '@modelcontextprotocol/client@2.4.0':
+     dependencies:
+       '@modelcontextprotocol/core': 2.4.0
+-      cross-spawn: 7.0.6
++      cross-spawn: 7.1.2
+       eventsource: 3.0.7
+       eventsource-parser: 3.1.1
+       jose: 6.2.14
+@@ -13257,23 +13259,23 @@ snapshots:
+ 
    '@modelcontextprotocol/node@2.1.2(@modelcontextprotocol/server@2.4.0)':
      dependencies:
 -      '@hono/node-server': 2.1.5(hono@4.13.13)
@@ -970,7 +950,7 @@ index feb9d6a..baa4195 100644
        '@modelcontextprotocol/server': 2.4.0
 -      hono: 4.13.13
 +      hono: 4.13.19
-
+ 
    '@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7)':
      dependencies:
 -      '@hono/node-server': 2.1.5(hono@4.13.13)
@@ -978,7 +958,10 @@ index feb9d6a..baa4195 100644
        ajv: 8.20.0
        ajv-formats: 3.0.1(ajv@8.20.0)
        content-type: 1.0.5
-@@ -13181,7 +13191,7 @@ snapshots:
+       cors: 2.8.6
+-      cross-spawn: 7.0.6
++      cross-spawn: 7.1.2
+       eventsource: 3.0.7
        eventsource-parser: 3.1.1
        express: 5.3.0(supports-color@10.2.2)
        express-rate-limit: 8.7.1(express@5.3.0(supports-color@10.2.2))(supports-color@10.2.2)
@@ -987,58 +970,47 @@ index feb9d6a..baa4195 100644
        jose: 6.2.14
        json-schema-typed: 8.0.2
        pkce-challenge: 5.0.1
-@@ -16511,7 +16521,7 @@ snapshots:
-
+@@ -15777,7 +15779,7 @@ snapshots:
+ 
+   croner@10.0.1: {}
+ 
+-  cross-spawn@7.0.6:
++  cross-spawn@7.1.2:
+     dependencies:
+       path-key: 3.1.1
+       shebang-command: 2.0.0
+@@ -16090,7 +16092,7 @@ snapshots:
+       '@humanwhocodes/retry': 0.4.3
+       '@types/estree': 1.0.9
+       ajv: 6.15.0
+-      cross-spawn: 7.0.6
++      cross-spawn: 7.1.2
+       debug: 4.4.3(supports-color@10.2.2)
+       escape-string-regexp: 4.0.0
+       eslint-scope: 9.1.2
+@@ -16647,7 +16649,7 @@ snapshots:
+ 
    highlight.js@11.12.0: {}
-
+ 
 -  hono@4.13.13: {}
 +  hono@4.13.19: {}
-
+ 
    hookable@6.1.2: {}
-
-@@ -17162,7 +17172,7 @@ snapshots:
-       nodemailer: 10.1.0
+ 
+@@ -17302,7 +17304,7 @@ snapshots:
+       nodemailer: 10.1.4
        punycode.js: 2.3.1
        tldts: 7.4.18
 -      undici: 8.11.2
-+      undici: 8.12.3
-
++      undici: 8.12.4
+ 
    mailparser@3.14.1:
      dependencies:
-@@ -19050,8 +19060,6 @@ snapshots:
-
-   undici-types@8.9.0: {}
-
--  undici@8.11.2: {}
--
-   undici@8.12.3: {}
-
-   unhomoglyph@1.0.6: {}
-@@ -19393,8 +19401,6 @@ snapshots:
-
-   zod@3.25.76: {}
-
--  zod@4.3.6: {}
--
-   zod@4.6.7: {}
-
-   zwitch@2.0.4: {}
 diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
-index 7e43293..20caf8e 100644
+index 0e1f668d3..bd5281517 100644
 --- a/pnpm-workspace.yaml
 +++ b/pnpm-workspace.yaml
-@@ -48,6 +48,10 @@ verifyDepsBeforeRun: false
- blockExoticSubdeps: true
-
- overrides:
-+  # GHSA-4w7w-5xrc-9h26 and related advisories: undici <8.12.2 (mailauth pins 8.11.2).
-+  "undici@>=8.0.0 <8.12.3": 8.12.3
-+  # GHSA-mrhx-c7xc-m3w5: zod <4.6.6 (Copilot SDK pins its own exact Zod).
-+  "@github/copilot-sdk@1.0.25>zod": 4.6.7
-   # Memory LanceDB supplies vectors; WhatsApp prepares thumbnails with Rastermill.
-   "@lancedb/lancedb>@huggingface/transformers": "-"
-   "baileys>sharp": "-"
-@@ -65,7 +69,10 @@ overrides:
+@@ -69,8 +69,14 @@ overrides:
    "@aws-sdk/core": 3.979.1
    "@aws-sdk/credential-provider-node": 3.972.92
    "@aws-sdk/xml-builder": 3.972.42
@@ -1048,10 +1020,14 @@ index 7e43293..20caf8e 100644
 +  "@hono/node-server": 2.1.11
 +  hono: 4.13.19
    axios: 1.21.0
++  # GHSA-ghv9-86vm-4v8m / GHSA-m6qr-m48x-3xhh / GHSA-w3gc-668g-rf8f (cross-spawn
++  # 7.0.0 - 7.1.0) reach the image through the ACP adapters.
++  cross-spawn: 7.1.2
    fast-uri: 4.2.3
    follow-redirects: 1.16.2
+   defu: 6.1.7
 diff --git a/scripts/lib/bundled-plugin-dependency-links.mjs b/scripts/lib/bundled-plugin-dependency-links.mjs
-index 80675fa..2e90ae4 100644
+index 80675fa04..2e90ae454 100644
 --- a/scripts/lib/bundled-plugin-dependency-links.mjs
 +++ b/scripts/lib/bundled-plugin-dependency-links.mjs
 @@ -22,8 +22,15 @@ export function linkInstalledPackageDirectory(source, target) {
@@ -1095,7 +1071,7 @@ index 80675fa..2e90ae4 100644
  }
 diff --git a/src/cli/plugins-cli.install-multiple.test.ts b/src/cli/plugins-cli.install-multiple.test.ts
 new file mode 100644
-index 0000000..c789bd3
+index 000000000..c789bd3d8
 --- /dev/null
 +++ b/src/cli/plugins-cli.install-multiple.test.ts
 @@ -0,0 +1,105 @@
@@ -1205,12 +1181,12 @@ index 0000000..c789bd3
 +  });
 +});
 diff --git a/src/cli/plugins-cli.runtime.ts b/src/cli/plugins-cli.runtime.ts
-index dd5b7b4..15a6693 100644
+index dd5b7b48b..15a669342 100644
 --- a/src/cli/plugins-cli.runtime.ts
 +++ b/src/cli/plugins-cli.runtime.ts
 @@ -140,15 +140,15 @@ async function runPluginPolicyCommand(
  }
-
+ 
  export async function runPluginsInstallAction(
 -  raw: string,
 +  sources: string[],
@@ -1229,7 +1205,7 @@ index dd5b7b4..15a6693 100644
          allowInstallPolicyWarningPrompt: true,
          invalidateRuntimeCache: false,
 diff --git a/src/cli/plugins-cli.ts b/src/cli/plugins-cli.ts
-index f47fbc5..9cdcfaa 100644
+index f47fbc5c0..9cdcfaaec 100644
 --- a/src/cli/plugins-cli.ts
 +++ b/src/cli/plugins-cli.ts
 @@ -141,10 +141,10 @@ export function registerPluginsCli(program: Command) {
@@ -1246,13 +1222,13 @@ index f47fbc5..9cdcfaa 100644
      )
      .option("-l, --link", "Link a local path instead of copying", false)
 diff --git a/src/cli/plugins-install-command.ts b/src/cli/plugins-install-command.ts
-index 40127df..71f454b 100644
+index 40127dfa0..71f454be4 100644
 --- a/src/cli/plugins-install-command.ts
 +++ b/src/cli/plugins-install-command.ts
 @@ -62,6 +62,19 @@ import { runWithLocalPluginState } from "./plugins-local-state.js";
  const DEPRECATED_DANGEROUS_FORCE_UNSAFE_INSTALL_WARNING =
    "--dangerously-force-unsafe-install is deprecated and no longer affects plugin installs because built-in install-time dangerous-code scanning has been removed. Configure security.installPolicy for operator-owned install decisions.";
-
+ 
 +/**
 + * Install sources in order. Each source keeps its own fresh config read, lifecycle
 + * lease, and persistence transaction; the first failure stops the batch.
@@ -1270,13 +1246,13 @@ index 40127df..71f454b 100644
  export async function runPluginInstallCommand(params: RunPluginInstallCommandParams) {
    assertConfigWriteAllowedInCurrentMode();
 diff --git a/src/commands/doctor-config-flow.gateway-bind-persistence.test.ts b/src/commands/doctor-config-flow.gateway-bind-persistence.test.ts
-index 923935f..448992a 100644
+index 923935f71..448992ae3 100644
 --- a/src/commands/doctor-config-flow.gateway-bind-persistence.test.ts
 +++ b/src/commands/doctor-config-flow.gateway-bind-persistence.test.ts
 @@ -80,6 +80,63 @@ it.each(["include", "invalid", "doctor"] as const)(
      }),
  );
-
+ 
 +it.each(["valid", "missing hash", "missing target"] as const)(
 +  "persists an authored include through a directory alias (%s)",
 +  async (identity) => {
@@ -1338,7 +1314,7 @@ index 923935f..448992a 100644
    "persists a prepared legacy plan only for its original source: %s",
    (scenario) =>
 diff --git a/src/commands/doctor/legacy-config-repair.ts b/src/commands/doctor/legacy-config-repair.ts
-index 4cc9cdd..9ef9322 100644
+index 4cc9cddf5..9ef9322ff 100644
 --- a/src/commands/doctor/legacy-config-repair.ts
 +++ b/src/commands/doctor/legacy-config-repair.ts
 @@ -107,7 +107,11 @@ export async function repairLegacyConfigForUpdateChannel(params: {
@@ -1355,13 +1331,13 @@ index 4cc9cdd..9ef9322 100644
        paths.length === 0 ||
        paths.some(
 diff --git a/src/infra/doctor-capture-retention.ts b/src/infra/doctor-capture-retention.ts
-index 16c2c37..f8f7527 100644
+index 16c2c375e..f8f752748 100644
 --- a/src/infra/doctor-capture-retention.ts
 +++ b/src/infra/doctor-capture-retention.ts
 @@ -19,14 +19,68 @@ type RetentionOptions = {
    now?: number;
  };
-
+ 
 +type StandaloneDoctorCaptureFacts = { createdAt: number; raw: string; dev: number; ino: number };
 +
 +/** Sealed, unassociated standalone original facts; undefined means the capture is protected. */
@@ -1511,7 +1487,7 @@ index 16c2c37..f8f7527 100644
          continue;
        }
 diff --git a/src/infra/npm-install-env.test.ts b/src/infra/npm-install-env.test.ts
-index 9251866..27fb06b 100644
+index 9251866a1..27fb06b05 100644
 --- a/src/infra/npm-install-env.test.ts
 +++ b/src/infra/npm-install-env.test.ts
 @@ -51,6 +51,50 @@ describe("npm project install env", () => {
@@ -1566,7 +1542,7 @@ index 9251866..27fb06b 100644
      const key = "NPM_CONFIG_FETCH_RETRIES";
      const env = createNpmProjectInstallEnv({ [key]: "0" });
 diff --git a/src/infra/npm-install-env.ts b/src/infra/npm-install-env.ts
-index a834f8c..36d5035 100644
+index a834f8cb2..36d503553 100644
 --- a/src/infra/npm-install-env.ts
 +++ b/src/infra/npm-install-env.ts
 @@ -354,6 +354,12 @@ export function createNpmProjectInstallEnv(
@@ -1593,7 +1569,7 @@ index a834f8c..36d5035 100644
    applyPosixNpmScriptShellEnv(installEnv);
 diff --git a/src/infra/sqlite-snapshot-prefetch.test.ts b/src/infra/sqlite-snapshot-prefetch.test.ts
 new file mode 100644
-index 0000000..5326c23
+index 000000000..5326c2351
 --- /dev/null
 +++ b/src/infra/sqlite-snapshot-prefetch.test.ts
 @@ -0,0 +1,129 @@
@@ -1728,7 +1704,7 @@ index 0000000..5326c23
 +});
 diff --git a/src/infra/sqlite-snapshot-prefetch.ts b/src/infra/sqlite-snapshot-prefetch.ts
 new file mode 100644
-index 0000000..b0226f3
+index 000000000..b0226f3bd
 --- /dev/null
 +++ b/src/infra/sqlite-snapshot-prefetch.ts
 @@ -0,0 +1,17 @@
@@ -1750,18 +1726,18 @@ index 0000000..b0226f3
 +  hashPublishedFileSync(imagePath, fs.lstatSync(imagePath, { bigint: true }));
 +}
 diff --git a/src/infra/sqlite-snapshot.ts b/src/infra/sqlite-snapshot.ts
-index 36e898b..3eaa53a 100644
+index 2498d2b7b..be4b16fe1 100644
 --- a/src/infra/sqlite-snapshot.ts
 +++ b/src/infra/sqlite-snapshot.ts
-@@ -40,6 +40,7 @@ import {
-   sameFileStatFingerprint,
-   type SqliteFileContent,
- } from "./sqlite-snapshot-file.js";
+@@ -44,6 +44,7 @@ import {
+   assertTargetAbsent,
+   assertSynchronousCallbackResult,
+ } from "./sqlite-snapshot-preconditions.js";
 +import { prefetchPrivateSqliteImage } from "./sqlite-snapshot-prefetch.js";
  import { removePublicationStagingDirectory } from "./sqlite-snapshot-publication-cleanup.js";
  import {
    prepareSqliteReadOnlyLocation,
-@@ -651,6 +652,7 @@ async function verifyAndPublishSqliteSnapshot(
+@@ -633,6 +634,7 @@ async function verifyAndPublishSqliteSnapshot(
              // Only a no-rewrite, no-callback image can defer to publication's check.
              // Compaction and transforms must always verify the raw acquired pages.
              if (autoVacuum !== 0 && autoVacuum !== 2) {
@@ -1771,7 +1747,7 @@ index 36e898b..3eaa53a 100644
                  source,
 diff --git a/src/infra/update-database-backup.staging.test.ts b/src/infra/update-database-backup.staging.test.ts
 new file mode 100644
-index 0000000..151765f
+index 000000000..151765ff6
 --- /dev/null
 +++ b/src/infra/update-database-backup.staging.test.ts
 @@ -0,0 +1,50 @@
@@ -1826,10 +1802,10 @@ index 0000000..151765f
 +  }
 +});
 diff --git a/src/infra/update-database-backup.ts b/src/infra/update-database-backup.ts
-index 6d2ce6a..7aaab7e 100644
+index 6e031bdda..e59894878 100644
 --- a/src/infra/update-database-backup.ts
 +++ b/src/infra/update-database-backup.ts
-@@ -28,9 +28,13 @@ import { formatErrorMessageWithCode } from "./errors.js";
+@@ -24,9 +24,13 @@ import { formatErrorMessageWithCode } from "./errors.js";
  import { isSqliteSnapshotFile } from "./sqlite-file-header.js";
  import { resolveSqliteDatabaseFilePaths } from "./sqlite-files.js";
  import { throwSqliteLifecycleErrors } from "./sqlite-lifecycle-errors.js";
@@ -1844,7 +1820,7 @@ index 6d2ce6a..7aaab7e 100644
  import { measureUpdateStateFiles } from "./update-candidate-io.js";
  import { UpdateStateDatabaseOwnerSchema, recoveryOwner } from "./update-candidate-paths.js";
  import type { UpdateStateInspectionProgress } from "./update-candidate-state.diagnostics.js";
-@@ -42,6 +46,7 @@ import {
+@@ -38,6 +42,7 @@ import {
    discoverUpdateStateSchemaInspectionInProcess,
    UpdateStateSchemaInspectionPlanSchema,
  } from "./update-candidate-state.js";
@@ -1852,7 +1828,7 @@ index 6d2ce6a..7aaab7e 100644
  import {
    readUpdateStateDatabaseSizes,
    readUpdateStateDatabaseSizesInProcess,
-@@ -620,106 +625,122 @@ export async function createUpdateDatabaseBackup({
+@@ -624,106 +629,122 @@ export async function createUpdateDatabaseBackup({
      const identity = await fs.lstat(directory, { bigint: true });
      try {
        const sourceEnv = input.env ?? process.env;
@@ -2075,7 +2051,7 @@ index 6d2ce6a..7aaab7e 100644
        throw new Error(
 diff --git a/src/infra/update-recovery-doctor-retention.test.ts b/src/infra/update-recovery-doctor-retention.test.ts
 new file mode 100644
-index 0000000..05be71f
+index 000000000..05be71f08
 --- /dev/null
 +++ b/src/infra/update-recovery-doctor-retention.test.ts
 @@ -0,0 +1,155 @@
@@ -2235,23 +2211,23 @@ index 0000000..05be71f
 +  expect(fs.existsSync(path.join(replaced, "manifest.json"))).toBe(true);
 +});
 diff --git a/src/infra/worker-task-server.ts b/src/infra/worker-task-server.ts
-index 919aec2..779cad1 100644
+index eab34349d..ea46286c4 100644
 --- a/src/infra/worker-task-server.ts
 +++ b/src/infra/worker-task-server.ts
-@@ -52,6 +52,8 @@ export function serveOwnedWorkerTasks<Output, Input = unknown>(
-     transferList?: (value: Output) => Transferable[];
-     closeResource?: (key?: string) => void | Promise<void>;
-     encodeResourceError?: (error: unknown) => unknown;
-+    /** Wake a synchronous consumer only after its reply or resource receipt is queued. */
-+    onReplySent?: () => void;
-     /** Unknown native state cannot publish a reusable task failure before isolate exit. */
-     retireOnError?: boolean;
-     /** Guest runtimes own their heap budget and lifetime across task boundaries. */
+@@ -52,6 +52,8 @@ type OwnedWorkerTaskServerOptions<Output> = {
+   transferList?: (value: Output) => Transferable[];
+   closeResource?: (key?: string) => void | Promise<void>;
+   encodeResourceError?: (error: unknown) => unknown;
++  /** Wake a synchronous consumer after a reply or receipt is queued. */
++  onReplySent?: () => void;
+   /** Unknown native state cannot publish a reusable task failure before isolate exit. */
+   retireOnError?: boolean;
+   /** Guest runtimes own their heap budget and lifetime across task boundaries. */
 diff --git a/src/plugins/loader.async-preparation.test.ts b/src/plugins/loader.async-preparation.test.ts
-index ffae5f5..f202496 100644
+index 2f589e8c4..7f29ce1d6 100644
 --- a/src/plugins/loader.async-preparation.test.ts
 +++ b/src/plugins/loader.async-preparation.test.ts
-@@ -15,7 +15,7 @@ import {
+@@ -16,7 +16,7 @@ import {
    useNoBundledPlugins,
    writePlugin,
  } from "./loader.test-fixtures.js";
@@ -2260,10 +2236,10 @@ index ffae5f5..f202496 100644
  import * as preparation from "./plugin-generation-worker.js";
  import { getPluginInstance } from "./plugin-instance-scope.js";
  import { withPluginSourceCaptureStorage } from "./plugin-source-capture-context.js";
-@@ -359,6 +359,80 @@ it.each(["synchronous CLI", "cached async"])("loads %s without worker acquisitio
+@@ -393,6 +393,80 @@ it.each(["synchronous CLI", "cached async"])("loads %s without worker acquisitio
    }),
  );
-
+ 
 +it("uses worker preparation through the Gateway startup owner", () =>
 +  isolated(async ({ first, second, options }) => {
 +    const { prepareGatewayPluginLoad } = await import("../gateway/server-plugin-bootstrap.js");
@@ -2343,7 +2319,7 @@ index ffae5f5..f202496 100644
    { first: "strict", second: "lenient" },
 diff --git a/src/plugins/plugin-generation-artifact.hashing.test.ts b/src/plugins/plugin-generation-artifact.hashing.test.ts
 new file mode 100644
-index 0000000..95baa78
+index 000000000..95baa7847
 --- /dev/null
 +++ b/src/plugins/plugin-generation-artifact.hashing.test.ts
 @@ -0,0 +1,247 @@
@@ -2595,10 +2571,10 @@ index 0000000..95baa78
 +  }
 +});
 diff --git a/src/plugins/plugin-generation-preparation.worker.ts b/src/plugins/plugin-generation-preparation.worker.ts
-index 30b09cc..436221e 100644
+index d59062a3f..bbbe2f6a8 100644
 --- a/src/plugins/plugin-generation-preparation.worker.ts
 +++ b/src/plugins/plugin-generation-preparation.worker.ts
-@@ -527,7 +527,11 @@ serveOwnedWorkerTasks<GenerationWorkerReply>(
+@@ -538,7 +538,11 @@ serveOwnedWorkerTasks<GenerationWorkerReply>(
          const { root: source } = await captureResource.request({
            type: "source",
            captureId: command.captureId,
@@ -2612,7 +2588,7 @@ index 30b09cc..436221e 100644
          });
          if (!source) {
 diff --git a/src/plugins/plugin-generation-worker-contract.ts b/src/plugins/plugin-generation-worker-contract.ts
-index 3ec5c45..9acd7b2 100644
+index ea9afd2c1..b7520f4c7 100644
 --- a/src/plugins/plugin-generation-worker-contract.ts
 +++ b/src/plugins/plugin-generation-worker-contract.ts
 @@ -26,6 +26,11 @@ export type GenerationWorkerInput = (
@@ -2629,7 +2605,7 @@ index 3ec5c45..9acd7b2 100644
        retainSourceCustody?: boolean;
 diff --git a/src/plugins/plugin-generation-worker.notifications.test.ts b/src/plugins/plugin-generation-worker.notifications.test.ts
 new file mode 100644
-index 0000000..0517277
+index 000000000..051727709
 --- /dev/null
 +++ b/src/plugins/plugin-generation-worker.notifications.test.ts
 @@ -0,0 +1,58 @@
@@ -2692,10 +2668,10 @@ index 0000000..0517277
 +  expect(workersActive()).toBe(false);
 +});
 diff --git a/src/plugins/plugin-generation-worker.test.ts b/src/plugins/plugin-generation-worker.test.ts
-index c008b57..1113e12 100644
+index da4e882d1..9b0f44320 100644
 --- a/src/plugins/plugin-generation-worker.test.ts
 +++ b/src/plugins/plugin-generation-worker.test.ts
-@@ -37,6 +37,7 @@ import {
+@@ -38,6 +38,7 @@ import {
    preparePluginNativeAdmissions,
    settlePluginNativeAdmissions,
  } from "./plugin-native-admission-state.js";
@@ -2703,7 +2679,7 @@ index c008b57..1113e12 100644
  import { withPluginSourceAdmissionPublisher } from "./plugin-source-admission-context.js";
  import type { PluginSourceAdmissionReceipt } from "./plugin-source-admission.types.js";
  import { withPluginSourceCaptureStorage } from "./plugin-source-capture-context.js";
-@@ -747,3 +748,60 @@ it("shares one worker while a sibling capture waits on host publication", async
+@@ -890,3 +891,60 @@ it("shares one worker while a sibling capture waits on host publication", async
      await retirePluginCache(siblingCache);
    }
  });
@@ -2765,10 +2741,10 @@ index c008b57..1113e12 100644
 +  });
 +});
 diff --git a/src/plugins/plugin-generation-worker.ts b/src/plugins/plugin-generation-worker.ts
-index f98c15d..4d14a55 100644
+index 5bbf0ee3d..3394272dd 100644
 --- a/src/plugins/plugin-generation-worker.ts
 +++ b/src/plugins/plugin-generation-worker.ts
-@@ -52,6 +52,7 @@ import { PluginSnapshotDependencyError } from "./plugin-snapshot-dependency-erro
+@@ -54,6 +54,7 @@ import { PluginSnapshotDependencyError } from "./plugin-snapshot-dependency-erro
  import { withPluginSourceAdmissionPublisher } from "./plugin-source-admission-context.js";
  import { createPluginSourceAdmissionPublisher } from "./plugin-source-admission-store.js";
  import { resolvePluginSourceCaptureStorage } from "./plugin-source-capture-context.js";
@@ -2776,7 +2752,7 @@ index f98c15d..4d14a55 100644
  import { subscribePluginNativeLoads } from "./plugin-source-capture-native-loads.js";
  import { createPluginSourceCaptureState } from "./plugin-source-capture-state.js";
  import { preparePluginSourceSnapshotAdmission } from "./plugin-source-snapshot-artifact.js";
-@@ -275,6 +276,9 @@ async function prepareOwnedPluginGeneration(params: OwnedPreparationParameters)
+@@ -288,6 +289,9 @@ async function prepareOwnedPluginGeneration(params: OwnedPreparationParameters)
    const { pool } = shared;
    const captureId = ++owner.nextCaptureId;
    const storage = resolvePluginSourceCaptureStorage();
@@ -2786,7 +2762,7 @@ index f98c15d..4d14a55 100644
    const installRoots = resolveActivePluginInstallRoots();
    const publishAdmission = createPluginSourceAdmissionPublisher({
      stateDir: installRoots.stateDir,
-@@ -573,6 +577,7 @@ async function prepareOwnedPluginGeneration(params: OwnedPreparationParameters)
+@@ -592,6 +596,7 @@ async function prepareOwnedPluginGeneration(params: OwnedPreparationParameters)
        entryFile,
        bundledReloadSource,
        storage,
@@ -2795,13 +2771,13 @@ index f98c15d..4d14a55 100644
        readOnly,
        retainSourceCustody: params.retainSourceCustody,
 diff --git a/src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts b/src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts
-index 03d2b3a..c5138ad 100644
+index 03d2b3a83..c5138ad00 100644
 --- a/src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts
 +++ b/src/plugins/plugin-instance-module-loader.failed-acquisition.test.ts
 @@ -69,6 +69,108 @@ it("releases the first resolver owner while a later workspace keeps the dispatch
    }
  });
-
+ 
 +it("keeps unrelated native imports outside the captured artifact's worker operations", async () => {
 +  const directory = temp.make("plugin-native-unrelated-imports-");
 +  const root = path.join(directory, "plugin");
@@ -2909,7 +2885,7 @@ index 03d2b3a..c5138ad 100644
    const captures = temp.make("plugin-native-failed-captures-");
 diff --git a/src/plugins/plugin-native-admission-module-graph.test.ts b/src/plugins/plugin-native-admission-module-graph.test.ts
 new file mode 100644
-index 0000000..d5dfe85
+index 000000000..d5dfe855e
 --- /dev/null
 +++ b/src/plugins/plugin-native-admission-module-graph.test.ts
 @@ -0,0 +1,79 @@
@@ -2993,7 +2969,7 @@ index 0000000..d5dfe85
 +  });
 +});
 diff --git a/src/plugins/plugin-native-admission-state.ts b/src/plugins/plugin-native-admission-state.ts
-index 7b4774f..a838306 100644
+index 7b4774f3a..a83830612 100644
 --- a/src/plugins/plugin-native-admission-state.ts
 +++ b/src/plugins/plugin-native-admission-state.ts
 @@ -1,5 +1,6 @@
@@ -3024,7 +3000,7 @@ index 7b4774f..a838306 100644
 +  Symbol.for("openclaw.pluginNativeAdmissionSnapshotOwners"),
 +  () => new WeakMap(),
 +);
-
+ 
  /** Publication bounds reusable code to the installed entries and configured workspaces. */
  export function publishInspectionNativeEsmPolicy(
 @@ -91,7 +103,10 @@ export function adoptPluginNativeAdmissions(
@@ -3040,7 +3016,7 @@ index 7b4774f..a838306 100644
    }
    for (const [key, receipt] of transfer.receipts) {
 diff --git a/src/plugins/plugin-package-metadata-capture.ts b/src/plugins/plugin-package-metadata-capture.ts
-index 51eefd2..33acd4e 100644
+index 51eefd24f..33acd4e10 100644
 --- a/src/plugins/plugin-package-metadata-capture.ts
 +++ b/src/plugins/plugin-package-metadata-capture.ts
 @@ -16,7 +16,7 @@ import {
@@ -3063,7 +3039,7 @@ index 51eefd2..33acd4e 100644
    let directory: string;
    try {
 diff --git a/src/plugins/plugin-source-capture-directory.test.ts b/src/plugins/plugin-source-capture-directory.test.ts
-index 5b76c88..a57a359 100644
+index 5b76c88d7..a57a35931 100644
 --- a/src/plugins/plugin-source-capture-directory.test.ts
 +++ b/src/plugins/plugin-source-capture-directory.test.ts
 @@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
@@ -3080,7 +3056,7 @@ index 5b76c88..a57a359 100644
  } from "./plugin-source-capture-directory.test-support.js";
 +import { resolvePluginSourceCaptureFallbackPrefix } from "./plugin-source-capture-path.js";
  import { pluginProcessRuntimeEntrypoints } from "./process-runtime.test-support.js";
-
+ 
  const temp = createTempDirTracker();
 @@ -291,7 +293,14 @@ function capturePaths(boundaryRoot: string, capturedFile: string, worker = false
    const captureRoot = worker ? path.dirname(boundaryRoot) : boundaryRoot;
@@ -3097,7 +3073,7 @@ index 5b76c88..a57a359 100644
 +  }
    return { boundaryRoot, capturedFile, captureRoot, instanceRoot };
  }
-
+ 
 @@ -415,8 +424,11 @@ it("retains mapped addons through exit; reclaims at startup", async () => {
      result.stdout,
    );
@@ -3119,7 +3095,7 @@ index 5b76c88..a57a359 100644
 +  expect(observed.directories.every((directory) => !fs.existsSync(directory))).toBe(true);
    expect(fs.readdirSync(path.join(stateDir, "tmp", "plugin-captures"))).toEqual([]);
  });
-
+ 
 @@ -434,6 +447,7 @@ it("disposes captures while sibling workers remain active", () => {
    const result = runChild(
      `
@@ -3151,7 +3127,7 @@ index 5b76c88..a57a359 100644
 +  // Disposable execution copies never touch the state volume.
 +  expect(fs.existsSync(path.join(stateDir, "tmp", "plugin-captures"))).toBe(false);
  });
-
+ 
  it.each(["natural", "failure", "explicit", "signal"])(
 @@ -482,9 +501,13 @@ it.each(["natural", "failure", "explicit", "signal"])(
        mode === "natural" ? 0 : mode === "failure" ? 1 : mode === "explicit" ? 2 : 143,
@@ -3187,11 +3163,11 @@ index 5b76c88..a57a359 100644
    fs.writeFileSync(path.join(legacy, "sentinel"), "legacy files have no custody token");
    age(legacy);
 -  vi.stubEnv("TMPDIR", path.dirname(legacy));
-
+ 
    const time = createGatewaySchedulerClock();
    const scheduler = createTestGatewayScheduler(time.clock);
 diff --git a/src/plugins/plugin-source-capture-directory.ts b/src/plugins/plugin-source-capture-directory.ts
-index ee3c4a2..8725f3d 100644
+index ee3c4a2cd..8725f3d7d 100644
 --- a/src/plugins/plugin-source-capture-directory.ts
 +++ b/src/plugins/plugin-source-capture-directory.ts
 @@ -21,6 +21,7 @@ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
@@ -3217,7 +3193,7 @@ index ee3c4a2..8725f3d 100644
 @@ -666,13 +672,34 @@ export function createPluginNativeCaptureRoot(
    }
  }
-
+ 
 +/**
 + * Disposable execution copies use process-local scratch unless an inspection explicitly
 + * selects its storage. Native admissions keep their own durable placement.
@@ -3251,7 +3227,7 @@ index ee3c4a2..8725f3d 100644
      const directory = instance.createDirectory(prefix);
      prepareTemporaryArtifactCleanup();
 diff --git a/src/plugins/plugin-source-capture-native-loads.ts b/src/plugins/plugin-source-capture-native-loads.ts
-index 015ee5b..4daa09b 100644
+index 015ee5b1b..4daa09b7d 100644
 --- a/src/plugins/plugin-source-capture-native-loads.ts
 +++ b/src/plugins/plugin-source-capture-native-loads.ts
 @@ -17,6 +17,7 @@ import {
@@ -3259,7 +3235,7 @@ index 015ee5b..4daa09b 100644
    SQLITE_STAGING_TOKEN_FILES,
  } from "../infra/sqlite-staging-token.js";
 +import { resolveGlobalSingleton } from "../shared/global-singleton.js";
-
+ 
  export async function reclaimLegacyPluginCapture(candidate: PluginCaptureReclaimCandidate) {
    const current = fs.lstatSync(candidate.directory);
 @@ -63,24 +64,39 @@ export type NativeCaptureMaintenance = {
@@ -3281,7 +3257,7 @@ index 015ee5b..4daa09b 100644
 +    installed: false,
 +  }),
 +);
-
+ 
  export function recordPluginNativeLoad(filename: string): void {
 -  observedNativeLoadPaths.add(
 -    process.platform === "win32" ? normalizeWindowsPathPreservingCase(filename) : filename,
@@ -3293,7 +3269,7 @@ index 015ee5b..4daa09b 100644
 +    observer(filename);
 +  }
  }
-
+ 
  export function subscribePluginNativeLoads(observer: (filename: string) => void): () => void {
 -  nativeLoadObservers.add(observer);
 +  nativeLoadObservation.observers.add(observer);
@@ -3302,7 +3278,7 @@ index 015ee5b..4daa09b 100644
 +    nativeLoadObservation.observers.delete(observer);
    };
  }
-
+ 
  function observePluginNativeLoads(): ReadonlySet<string> {
 +  if (nativeLoadObservation.installed) {
 +    return nativeLoadObservation.paths;
@@ -3329,10 +3305,10 @@ index 015ee5b..4daa09b 100644
 +  nativeLoadObservation.installed = true;
 +  return nativeLoadObservation.paths;
  }
-
+ 
  export function createPluginNativeCaptureCustody(ownedRoots: Set<string>) {
 diff --git a/src/plugins/plugin-source-capture-recovery.test.ts b/src/plugins/plugin-source-capture-recovery.test.ts
-index 4c3b5b8..2c35f36 100644
+index 4c3b5b8c9..2c35f36f5 100644
 --- a/src/plugins/plugin-source-capture-recovery.test.ts
 +++ b/src/plugins/plugin-source-capture-recovery.test.ts
 @@ -29,6 +29,7 @@ import {
@@ -3341,7 +3317,7 @@ index 4c3b5b8..2c35f36 100644
  } from "./plugin-source-capture-directory.test-support.js";
 +import { resolvePluginSourceCaptureFallbackPrefix } from "./plugin-source-capture-path.js";
  import { writeArtifact as write } from "./public-surface.test-support.js";
-
+ 
  const temp = useAutoCleanupTempDirTracker((cleanup) =>
 @@ -377,6 +378,11 @@ it.each(["sync", "async"])("preserves custody after partial %s disposal", async
    expectBytes(payload, "export default 1");
@@ -3375,13 +3351,13 @@ index 4c3b5b8..2c35f36 100644
    vi.spyOn(fs, "chmodSync").mockImplementation((target, mode) => {
      if (typeof target === "string" && path.dirname(target) === path.dirname(first)) {
 diff --git a/src/plugins/plugin-source-file.copy.test.ts b/src/plugins/plugin-source-file.copy.test.ts
-index b23f70f..f1d3a83 100644
+index a25de476a..7396931d2 100644
 --- a/src/plugins/plugin-source-file.copy.test.ts
 +++ b/src/plugins/plugin-source-file.copy.test.ts
-@@ -24,6 +24,73 @@ function fixture(bytes = Buffer.from("captured")) {
+@@ -25,6 +25,73 @@ function fixture(bytes = Buffer.from("captured")) {
    return { root, source, target, bytes, copy };
  }
-
+ 
 +it.each([
 +  ["small", Buffer.from("captured")],
 +  ["guarded", Buffer.alloc(64 * 1024 + 1, "G")],
@@ -3453,13 +3429,13 @@ index b23f70f..f1d3a83 100644
    const { source, target, bytes, copy } = fixture();
    const admitted = fs.statSync(source, { bigint: true });
 diff --git a/src/plugins/plugin-source-file.ts b/src/plugins/plugin-source-file.ts
-index 611326a..794abe8 100644
+index b6e88b3db..fa21a206e 100644
 --- a/src/plugins/plugin-source-file.ts
 +++ b/src/plugins/plugin-source-file.ts
 @@ -187,18 +187,45 @@ function resolveNativeCopySource(boundary: string, source: string) {
    return { rootPath, absolutePath: path.join(rootPath, relative) };
  }
-
+ 
 +type CopyPluginSourceFileOptions = {
 +  hashCopiedContent?: boolean;
 +  preserveSourceMode?: boolean;
@@ -3575,7 +3551,7 @@ index 611326a..794abe8 100644
          // fs-safe wraps native failures; retain the disk-full code and detail that
          // plugin-load diagnostics use to explain how to recover.
 diff --git a/src/plugins/prune-docker-plugin-dist.test.ts b/src/plugins/prune-docker-plugin-dist.test.ts
-index 25f23a4..cb68733 100644
+index 25f23a450..cb6873344 100644
 --- a/src/plugins/prune-docker-plugin-dist.test.ts
 +++ b/src/plugins/prune-docker-plugin-dist.test.ts
 @@ -3,6 +3,7 @@ import fs from "node:fs";
@@ -3589,7 +3565,7 @@ index 25f23a4..cb68733 100644
 @@ -82,6 +83,51 @@ afterEach(() => {
    cleanupTempDirs(tempDirs);
  });
-
+ 
 +describe("shared bundled-plugin dependencies", () => {
 +  it("reuses the same canonical package when linking shared runtime chunks", () => {
 +    const root = makeRepoRoot([]);
@@ -3639,7 +3615,7 @@ index 25f23a4..cb68733 100644
    it("parses space and comma separated Docker plugin keep lists", () => {
      expect([...parseDockerPluginKeepList("diagnostics-otel feishu,discord")]).toEqual([
 diff --git a/src/state/openclaw-state-db-publication-authority.test.ts b/src/state/openclaw-state-db-publication-authority.test.ts
-index 88d5b4d..a06a4b3 100644
+index 88d5b4d1c..a06a4b35e 100644
 --- a/src/state/openclaw-state-db-publication-authority.test.ts
 +++ b/src/state/openclaw-state-db-publication-authority.test.ts
 @@ -1,6 +1,7 @@
@@ -3711,7 +3687,7 @@ index 88d5b4d..a06a4b3 100644
 +  });
  });
 diff --git a/src/state/openclaw-state-db-readonly.snapshot-admission.test.ts b/src/state/openclaw-state-db-readonly.snapshot-admission.test.ts
-index 42b0dd9..c526341 100644
+index 42b0dd95a..c526341a2 100644
 --- a/src/state/openclaw-state-db-readonly.snapshot-admission.test.ts
 +++ b/src/state/openclaw-state-db-readonly.snapshot-admission.test.ts
 @@ -3,6 +3,7 @@ import path from "node:path";
@@ -3725,7 +3701,7 @@ index 42b0dd9..c526341 100644
 @@ -503,6 +504,68 @@ it.each(["schema", "offline"] as const)(
    },
  );
-
+ 
 +it("waits for a foreign PID namespace heartbeat before admitting one discovery snapshot", async () => {
 +  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 +  try {
@@ -3792,7 +3768,7 @@ index 42b0dd9..c526341 100644
    "unclassified",
    "other database",
 diff --git a/src/state/openclaw-state-read-snapshot-source.ts b/src/state/openclaw-state-read-snapshot-source.ts
-index 3c00625..aa0d489 100644
+index 3c0062589..aa0d48945 100644
 --- a/src/state/openclaw-state-read-snapshot-source.ts
 +++ b/src/state/openclaw-state-read-snapshot-source.ts
 @@ -7,6 +7,7 @@ import {
@@ -3826,10 +3802,10 @@ index 3c00625..aa0d489 100644
            }
            const now = performance.now();
 diff --git a/test/docker-entrypoint.test.ts b/test/docker-entrypoint.test.ts
-index 0ce0d97..abb84a1 100644
+index 4b102a3ec..abb84a15c 100644
 --- a/test/docker-entrypoint.test.ts
 +++ b/test/docker-entrypoint.test.ts
-@@ -13,12 +13,28 @@ function fixture(command: CommandFixture) {
+@@ -13,14 +13,42 @@ function fixture(command: CommandFixture) {
      fs.copyFileSync(path.resolve(file), path.join(root, file));
    }
    fs.mkdirSync(path.join(root, "dist"));
@@ -3847,9 +3823,8 @@ index 0ce0d97..abb84a1 100644
    const cli = String.raw`#!${process.execPath}
  import fs from 'node:fs';
  const args = process.argv.slice(2);
- fs.appendFileSync(process.env.RECORD, JSON.stringify({args, pid:process.pid, parentPid:process.ppid, marker:process.env.OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER})+'\n');
--if (args.includes('doctor')) {
--  if (process.env.INTERRUPT_DOCTOR) {
+-fs.appendFileSync(process.env.RECORD, JSON.stringify({args})+'\n');
++fs.appendFileSync(process.env.RECORD, JSON.stringify({args, pid:process.pid, parentPid:process.ppid, marker:process.env.OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER})+'\n');
 +if (args.includes('config') && args.includes('validate')) {
 +  if (process.env.INTERRUPT_VALIDATE) process.kill(process.ppid, process.env.INTERRUPT_VALIDATE);
 +  process.exit(Number(process.env.VALIDATE_EXIT || 0));
@@ -3857,18 +3832,16 @@ index 0ce0d97..abb84a1 100644
 +const interrupt = args.includes('doctor') ? process.env.INTERRUPT_DOCTOR : process.env.INTERRUPT_INSTALL;
 +if (args.includes('doctor') || args.includes('install')) {
 +  if (interrupt) {
-     for (const signal of ['SIGTERM', 'SIGINT']) {
-       process.on(signal, () => setImmediate(() => {
-         fs.appendFileSync(process.env.RECORD, JSON.stringify({stopped:true, signal})+'\n');
-@@ -26,13 +42,13 @@ if (args.includes('doctor')) {
-       }));
-     }
-     setInterval(() => {}, 1000);
--    process.kill(process.ppid, process.env.INTERRUPT_DOCTOR);
--  } else process.exit(Number(process.env.DOCTOR_EXIT || 0));
++    for (const signal of ['SIGTERM', 'SIGINT']) {
++      process.on(signal, () => setImmediate(() => {
++        fs.appendFileSync(process.env.RECORD, JSON.stringify({stopped:true, signal})+'\n');
++        process.exit(0);
++      }));
++    }
++    setInterval(() => {}, 1000);
 +    process.kill(process.ppid, interrupt);
 +  } else process.exit(Number(args.includes('doctor') ? process.env.DOCTOR_EXIT || 0 : process.env.INSTALL_EXIT || 0));
- }
++}
  `;
    fs.writeFileSync(path.join(root, "openclaw.mjs"), cli, { mode: 0o755 });
    fs.writeFileSync(path.join(root, "dist/index.js"), cli);
@@ -3877,7 +3850,7 @@ index 0ce0d97..abb84a1 100644
    const record = path.join(root, "calls.jsonl");
    const runCommand = (argv: string[], env: Record<string, string> = {}) =>
      command.run(process.execPath, [path.join(root, "docker-entrypoint.mjs"), ...argv], {
-@@ -57,10 +73,381 @@ if (args.includes('doctor')) {
+@@ -45,15 +73,395 @@ fs.appendFileSync(process.env.RECORD, JSON.stringify({args})+'\n');
      runCommand,
      run: (args: string[], env: Record<string, string> = {}) =>
        runCommand([process.execPath, ...args], env),
@@ -4085,7 +4058,11 @@ index 0ce0d97..abb84a1 100644
 +    }
 +  });
 +
-+  it.for([
+   it.for([
+-    { args: ["openclaw.mjs", "gateway"] },
+-    { args: ["openclaw", "gateway"], installed: true },
+-    { args: ["dist/index.js", "gateway", "--bind", "lan", "--port", "18789"] },
+-  ])("execs the command directly: $args", async ({ args, installed }, { command }) => {
 +    [
 +      "duplicate",
 +      ["--select-bundled-plugin", "alpha", "--select-bundled-plugin", "alpha", "gateway"],
@@ -4256,21 +4233,97 @@ index 0ce0d97..abb84a1 100644
 +    expect(fs.existsSync(receipt)).toBe(false);
 +  });
 +
-   it.for([
-     { args: ["openclaw.mjs", "gateway"], rootOptions: [] },
-     { args: ["openclaw", "gateway"], rootOptions: [], installed: true },
-@@ -73,6 +460,7 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
-     { args: ["openclaw.mjs", "--dev", "gateway"], rootOptions: ["--dev"] },
-     { args: ["openclaw.mjs", "gateway", "--dev"], rootOptions: [] },
-     { args: ["openclaw.mjs", "gateway", "--token", "--reset"], rootOptions: [] },
++  it.for([
++    { args: ["openclaw.mjs", "gateway"], rootOptions: [] },
++    { args: ["openclaw", "gateway"], rootOptions: [], installed: true },
++    { args: ["dist/index.js", "gateway", "--bind", "lan", "--port", "18789"], rootOptions: [] },
++    {
++      args: ["openclaw.mjs", "--profile", "demo", "gateway", "run", "--no-color"],
++      rootOptions: ["--profile", "demo", "--no-color"],
++    },
++    { args: ["openclaw.mjs", "gateway", "--profile=demo"], rootOptions: ["--profile=demo"] },
++    { args: ["openclaw.mjs", "--dev", "gateway"], rootOptions: ["--dev"] },
++    { args: ["openclaw.mjs", "gateway", "--dev"], rootOptions: [] },
++    { args: ["openclaw.mjs", "gateway", "--token", "--reset"], rootOptions: [] },
 +    { args: ["openclaw.mjs", "gateway", "--token", "--select-bundled-plugin"], rootOptions: [] },
-   ])("execs after Doctor: $args", async ({ args, rootOptions, installed }, { command }) => {
++  ])("execs after Doctor: $args", async ({ args, rootOptions, installed }, { command }) => {
      const f = fixture(command);
      if (installed) {
-@@ -168,4 +556,34 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
-       undefined,
-     ]);
+       fs.symlinkSync("openclaw.mjs", path.join(f.root, "openclaw"));
+@@ -63,7 +471,26 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
+       : await f.run(args);
+     expect(result, result.stderr).toMatchObject({ status: 0, signal: null, error: undefined });
+     const rows = f.read();
+-    expect(rows.map((row) => row.args)).toEqual([args.slice(1)]);
++    expect(rows.map((row) => row.args)).toEqual([
++      [...rootOptions, "doctor", "--fix", "--non-interactive"],
++      args.slice(1),
++    ]);
++    expect(rows[1].pid).toBe(rows[0].parentPid);
++  });
++
++  it.for(
++    [
++      ["gateway", "--help"],
++      ["--version"],
++      ["doctor", "--fix"],
++      ["gateway", "status"],
++      ["gateway", "--dev", "--reset"],
++      ["gateway", "--", "--profile", "literal"],
++    ].map((args) => ({ args })),
++  )("skips Doctor: $args", async ({ args }, { command }) => {
++    const f = fixture(command);
++    expect((await f.run(["openclaw.mjs", ...args])).status).toBe(0);
++    expect(f.read().map((row) => row.args)).toEqual([args]);
    });
+ 
+   it.for(["-0", "NAME=value"])(
+@@ -87,4 +514,76 @@ describe.skipIf(process.platform === "win32")("Docker image activation", () => {
+     const result = await f.runCommand(args, { PATH: `${first}:${second}` });
+     expect(result).toMatchObject({ status: 0, stdout: "unchanged", error: undefined });
+   });
++
++  it.for([
++    { signal: undefined, forwarded: undefined, status: 78 },
++    { signal: "SIGTERM", forwarded: "SIGTERM", status: 143 },
++    { signal: "SIGINT", forwarded: "SIGINT", status: 130 },
++    { signal: "SIGHUP", forwarded: "SIGTERM", status: 129 },
++    { signal: "SIGQUIT", forwarded: "SIGTERM", status: 131 },
++  ])("stops after Doctor exits $status", async ({ signal, forwarded, status }, { command }) => {
++    const f = fixture(command);
++    const env: Record<string, string> = signal
++      ? { INTERRUPT_DOCTOR: signal }
++      : { DOCTOR_EXIT: "78" };
++    expect((await f.run(["openclaw.mjs", "gateway"], env)).status).toBe(status);
++    expect(f.read().map(({ args, ...event }) => args ?? event)).toEqual([
++      ["doctor", "--fix", "--non-interactive"],
++      ...(forwarded ? [{ stopped: true, signal: forwarded }] : []),
++    ]);
++  });
++
++  it("scopes Doctor capture markers to the activation", async ({ command }) => {
++    const f = fixture(command);
++    // An inherited path never replaces the marker this container's activation owns.
++    const inherited = { OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER: "/elsewhere/marker" };
++    expect((await f.run(["openclaw.mjs", "gateway"], inherited)).status).toBe(0);
++    expect((await f.run(["openclaw.mjs", "gateway"])).status).toBe(0);
++    expect((await f.run(["openclaw.mjs", "--profile", "demo", "gateway"])).status).toBe(0);
++    const rows = f.read();
++    const markers = rows.filter((row) => row.args.includes("doctor")).map((row) => row.marker);
++    expect(markers).toHaveLength(3);
++    for (const marker of markers) {
++      expect(path.dirname(marker)).toBe(f.root);
++    }
++    expect(markers[1]).toBe(markers[0]);
++    expect(markers[2]).not.toBe(markers[0]);
++    // Doctor owns the marker; the activation adapter never creates it.
++    expect(fs.existsSync(markers[0])).toBe(false);
++    expect(rows.filter((row) => !row.args.includes("doctor")).map((row) => row.marker)).toEqual([
++      "/elsewhere/marker",
++      undefined,
++      undefined,
++    ]);
++  });
 +
 +  it("keeps Doctor's capture marker on receipt activations and skips both on routine boots", async ({
 +    command,
@@ -4303,7 +4356,7 @@ index 0ce0d97..abb84a1 100644
 +  });
  });
 diff --git a/test/vitest/vitest.cli-process-paths.mjs b/test/vitest/vitest.cli-process-paths.mjs
-index bb7243f..3b3b726 100644
+index 92495ca97..fba10e95d 100644
 --- a/test/vitest/vitest.cli-process-paths.mjs
 +++ b/test/vitest/vitest.cli-process-paths.mjs
 @@ -14,6 +14,7 @@ export const cliProcessTestFiles = [
@@ -4313,4 +4366,4 @@ index bb7243f..3b3b726 100644
 +  "src/cli/plugins-cli.install-multiple.test.ts",
    "src/cli/acp-cli-exit.process.test.ts",
    "src/cli/agent-session-affinity.process.test.ts",
-   "src/cli/capability-local-audio-path.process.test.ts",
+   "src/cli/agent-local-rpc-cleanup.process.test.ts",
