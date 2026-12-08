@@ -31,7 +31,7 @@ COPY --from=openclaw-release /app/dist/build-info.json /tmp/release-build-info.j
 COPY scripts/check-slack-routing.ts /tmp/check-slack-routing.ts
 RUN node /tmp/check-slack-routing.ts identity /app /tmp/release-build-info.json
 COPY scripts/openclaw-plugin-capture.patch /tmp/openclaw-plugin-capture.patch
-ADD --checksum=sha256:0e5ef12087542991b17706b4bf42138493da538b483364fe79e52b917f0be1f1 https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/f61c334fc221a56be93166aa22710a145237991f/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
+ADD --checksum=sha256:4bd8de775ec5965acc2e4ea6b10f4f0911edfc6b3bd56a0ecb03ed32df0bdb4d https://raw.githubusercontent.com/stevekinney/openclaw-plugin-slack-workspace/c957fdd99332f16c7e1e55eb4e2da66e391914a9/docs/openclaw-routing.patch /tmp/openclaw-slack-routing.patch
 RUN git apply --check /tmp/openclaw-plugin-capture.patch \
  && git apply /tmp/openclaw-plugin-capture.patch \
  && git apply --check /tmp/openclaw-slack-routing.patch \
