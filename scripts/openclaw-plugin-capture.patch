@@ -1,3 +1,77 @@
+diff --git a/cli-root-options.d.mts b/cli-root-options.d.mts
+index f47d84546..fde7e1cd4 100644
+--- a/cli-root-options.d.mts
++++ b/cli-root-options.d.mts
+@@ -27,6 +27,10 @@ export function getCommandPositionalsWithRootOptions(
+   argv: readonly string[],
+   options: CommandPositionalsParseOptions,
+ ): string[] | null;
++export function getCommandOptionsWithRootOptions(
++  argv: readonly string[],
++  options: Omit<CommandPositionalsParseOptions, "maxPositionals">,
++): { rootOptions: string[]; commandOptions: string[] } | null;
+ export function getCommandArgsWithRootOptions(
+   argv: readonly string[],
+   options: Omit<CommandPositionalsParseOptions, "maxPositionals">,
+diff --git a/cli-root-options.mjs b/cli-root-options.mjs
+index f603854ce..52bc3e933 100644
+--- a/cli-root-options.mjs
++++ b/cli-root-options.mjs
+@@ -146,11 +146,18 @@ export function getCommandArgsWithRootOptions(argv, options) {
+   return parseCommandArgsWithRootOptions(argv, options, true);
+ }
+ 
+-function parseCommandArgsWithRootOptions(argv, options, returnTail) {
++/** Keep option roles intact when another command must use the same root selectors. */
++export function getCommandOptionsWithRootOptions(argv, options) {
++  return parseCommandArgsWithRootOptions(argv, options, false, true);
++}
++
++function parseCommandArgsWithRootOptions(argv, options, returnTail, returnOptions = false) {
+   const args = argv.slice(2);
+   const booleanFlags = new Set(options.booleanFlags ?? []);
+   const valueFlags = new Set(options.valueFlags ?? []);
+   const positionals = [];
++  const rootOptions = [];
++  const commandOptions = [];
+   let commandIndex = 0;
+   let literal = false;
+ 
+@@ -172,6 +179,9 @@ function parseCommandArgsWithRootOptions(argv, options, returnTail) {
+         ? consumeRootCommandOptionToken(args, index)
+         : consumeRootOptionToken(args, index);
+     if (rootConsumed > 0) {
++      // Gateway's post-command --dev bootstraps its workspace, not a root profile.
++      const destination = commandIndex > 0 && booleanFlags.has(arg) ? commandOptions : rootOptions;
++      destination.push(...args.slice(index, index + rootConsumed));
+       index += rootConsumed - 1;
+       continue;
+     }
+@@ -186,6 +196,7 @@ function parseCommandArgsWithRootOptions(argv, options, returnTail) {
+       if (optionConsumed === 0 || commandIndex === 0) {
+         return null;
+       }
++      commandOptions.push(arg);
+       index += optionConsumed - 1;
+       continue;
+     }
+@@ -202,10 +213,14 @@ function parseCommandArgsWithRootOptions(argv, options, returnTail) {
+       continue;
+     }
+     positionals.push(arg);
+-    if (positionals.length === options.maxPositionals) {
++    if (!returnOptions && positionals.length === options.maxPositionals) {
+       return positionals;
+     }
+   }
+ 
+-  return commandIndex < options.commandPath.length ? null : positionals;
++  return commandIndex < options.commandPath.length
++    ? null
++    : returnOptions
++      ? { rootOptions, commandOptions }
++      : positionals;
+ }
 diff --git a/docker-entrypoint.mjs b/docker-entrypoint.mjs
 index c191e5cd5..e2feb30e3 100644
 --- a/docker-entrypoint.mjs
@@ -758,10 +832,10 @@ index fedfa8725..fbeaa406c 100644
            });
          return;
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 731aca892..cafc3e533 100644
+index 731aca892..1ede6424a 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -180,7 +180,8 @@ overrides:
+@@ -180,8 +180,10 @@ overrides:
    '@aws-sdk/core': 3.979.1
    '@aws-sdk/credential-provider-node': 3.972.92
    '@aws-sdk/xml-builder': 3.972.42
@@ -769,9 +843,11 @@ index 731aca892..cafc3e533 100644
 +  '@hono/node-server': 2.1.11
 +  hono: 4.13.19
    axios: 1.21.0
++  cross-spawn: 7.1.2
    fast-uri: 4.2.3
    follow-redirects: 1.16.2
-@@ -4496,11 +4497,11 @@ packages:
+   defu: 6.1.7
+@@ -4496,11 +4498,11 @@ packages:
      resolution: {integrity: sha512-84/0u0kqKy4qcKupIDaTtbkmk+3qFDuMzxTC0NPfVlHcUT+jHGdP+QCqwEw94/GJxRezDeBLwxaclkBZgCdeUg==}
      hasBin: true
  
@@ -786,7 +862,7 @@ index 731aca892..cafc3e533 100644
  
    '@huggingface/tokenizers@0.2.0':
      resolution: {integrity: sha512-LidMHe1FpcSYH4vcSjXooda34pC0M8m1gmDOv7SQi6Iv+ib1zX7J3sHBCC9/3FPCkn2k1b55FneVqMRxrr99pg==}
-@@ -5457,7 +5458,7 @@ packages:
+@@ -5457,7 +5459,7 @@ packages:
      resolution: {integrity: sha512-sD4iLgOdRu6H1jMtRpFAb+fzJrrrM5WO/ojX+vNtR+si9WLuxWKFNjluBTTK6ea75x4BAAoswCF5YGUZKqW3vQ==}
      engines: {node: '>=22.19.0'}
      peerDependencies:
@@ -795,7 +871,7 @@ index 731aca892..cafc3e533 100644
  
    '@openclaw/uirouter@0.1.3':
      resolution: {integrity: sha512-mtn3bIR/SK4xWJQ4KkFw0tq0ZEb5AWOJ0bTNpfDJxM2edEowUbdfLFDOptGoUsrw1mgcSPvcYMtBRESfEDYZPQ==}
-@@ -6487,7 +6488,7 @@ packages:
+@@ -6487,7 +6489,7 @@ packages:
      resolution: {integrity: sha512-F9T+FKbtsYRKV23X8l6WW1fx7ncqsMufg+HLA4ffHf/MvZSCvPunFw576ekmY0Q03kgTAIByTKDJxnM+wn1okg==}
      engines: {node: '>=20', npm: '>=9.6.4'}
      peerDependencies:
@@ -804,7 +880,18 @@ index 731aca892..cafc3e533 100644
  
    '@slack/types@3.3.0':
      resolution: {integrity: sha512-11r2kM9Zy/UlaV6OwPibZueVlyNJ5xtHEHK/iYDnPLyhQcxRtsifNAwNhJ1Lm0nszW4jrWCHThXCHCNJC/hvqg==}
-@@ -8515,8 +8516,8 @@ packages:
+@@ -7796,8 +7798,8 @@ packages:
+     resolution: {integrity: sha512-ixNtAJndqh173VQ4KodSdJEI6nuioBWI0V1ITNKhZZsO0pEMoDxz539T4FTTbSZ/xIOSuDnzxLVRqBVSvPNE2g==}
+     engines: {node: '>=18.0'}
+ 
+-  cross-spawn@7.0.6:
+-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
++  cross-spawn@7.1.2:
++    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
+     engines: {node: '>= 8'}
+ 
+   crypt@0.0.2:
+@@ -8515,8 +8517,8 @@ packages:
      resolution: {integrity: sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg==}
      engines: {node: '>=12.0.0'}
  
@@ -815,7 +902,7 @@ index 731aca892..cafc3e533 100644
      engines: {node: '>=16.9.0'}
  
    hookable@6.1.2:
-@@ -9715,7 +9716,7 @@ packages:
+@@ -9715,7 +9717,7 @@ packages:
        '@smithy/hash-node': '>=4.3.0 <5'
        '@smithy/signature-v4': '>=5.4.0 <6'
        google-auth-library: '>=9.15.1 <12'
@@ -824,7 +911,16 @@ index 731aca892..cafc3e533 100644
        ws: ^8.21.0
        zod: ^3.25 || ^4.0
      peerDependenciesMeta:
-@@ -12740,9 +12741,9 @@ snapshots:
+@@ -11249,7 +11251,7 @@ snapshots:
+     dependencies:
+       '@agentclientprotocol/sdk': 2.0.2(zod@4.6.7)
+       '@openai/codex': 0.172.0
+-      cross-spawn: 7.0.6
++      cross-spawn: 7.1.2
+       diff: 9.0.0
+       open: 11.0.4
+       vscode-jsonrpc: 9.0.3
+@@ -12740,9 +12742,9 @@ snapshots:
      transitivePeerDependencies:
        - supports-color
  
@@ -836,7 +932,16 @@ index 731aca892..cafc3e533 100644
  
    '@huggingface/tokenizers@0.2.0': {}
  
-@@ -13257,13 +13258,13 @@ snapshots:
+@@ -13235,7 +13237,7 @@ snapshots:
+   '@modelcontextprotocol/client@2.4.0':
+     dependencies:
+       '@modelcontextprotocol/core': 2.4.0
+-      cross-spawn: 7.0.6
++      cross-spawn: 7.1.2
+       eventsource: 3.0.7
+       eventsource-parser: 3.1.1
+       jose: 6.2.14
+@@ -13257,23 +13259,23 @@ snapshots:
  
    '@modelcontextprotocol/node@2.1.2(@modelcontextprotocol/server@2.4.0)':
      dependencies:
@@ -853,7 +958,10 @@ index 731aca892..cafc3e533 100644
        ajv: 8.20.0
        ajv-formats: 3.0.1(ajv@8.20.0)
        content-type: 1.0.5
-@@ -13273,7 +13274,7 @@ snapshots:
+       cors: 2.8.6
+-      cross-spawn: 7.0.6
++      cross-spawn: 7.1.2
+       eventsource: 3.0.7
        eventsource-parser: 3.1.1
        express: 5.3.0(supports-color@10.2.2)
        express-rate-limit: 8.7.1(express@5.3.0(supports-color@10.2.2))(supports-color@10.2.2)
@@ -862,7 +970,25 @@ index 731aca892..cafc3e533 100644
        jose: 6.2.14
        json-schema-typed: 8.0.2
        pkce-challenge: 5.0.1
-@@ -16647,7 +16648,7 @@ snapshots:
+@@ -15777,7 +15779,7 @@ snapshots:
+ 
+   croner@10.0.1: {}
+ 
+-  cross-spawn@7.0.6:
++  cross-spawn@7.1.2:
+     dependencies:
+       path-key: 3.1.1
+       shebang-command: 2.0.0
+@@ -16090,7 +16092,7 @@ snapshots:
+       '@humanwhocodes/retry': 0.4.3
+       '@types/estree': 1.0.9
+       ajv: 6.15.0
+-      cross-spawn: 7.0.6
++      cross-spawn: 7.1.2
+       debug: 4.4.3(supports-color@10.2.2)
+       escape-string-regexp: 4.0.0
+       eslint-scope: 9.1.2
+@@ -16647,7 +16649,7 @@ snapshots:
  
    highlight.js@11.12.0: {}
  
@@ -871,7 +997,7 @@ index 731aca892..cafc3e533 100644
  
    hookable@6.1.2: {}
  
-@@ -17302,7 +17303,7 @@ snapshots:
+@@ -17302,7 +17304,7 @@ snapshots:
        nodemailer: 10.1.4
        punycode.js: 2.3.1
        tldts: 7.4.18
@@ -881,10 +1007,10 @@ index 731aca892..cafc3e533 100644
    mailparser@3.14.1:
      dependencies:
 diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
-index 0e1f668d3..7adf6d5dc 100644
+index 0e1f668d3..bd5281517 100644
 --- a/pnpm-workspace.yaml
 +++ b/pnpm-workspace.yaml
-@@ -69,7 +69,10 @@ overrides:
+@@ -69,8 +69,14 @@ overrides:
    "@aws-sdk/core": 3.979.1
    "@aws-sdk/credential-provider-node": 3.972.92
    "@aws-sdk/xml-builder": 3.972.42
@@ -894,8 +1020,12 @@ index 0e1f668d3..7adf6d5dc 100644
 +  "@hono/node-server": 2.1.11
 +  hono: 4.13.19
    axios: 1.21.0
++  # GHSA-ghv9-86vm-4v8m / GHSA-m6qr-m48x-3xhh / GHSA-w3gc-668g-rf8f (cross-spawn
++  # 7.0.0 - 7.1.0) reach the image through the ACP adapters.
++  cross-spawn: 7.1.2
    fast-uri: 4.2.3
    follow-redirects: 1.16.2
+   defu: 6.1.7
 diff --git a/scripts/lib/bundled-plugin-dependency-links.mjs b/scripts/lib/bundled-plugin-dependency-links.mjs
 index 80675fa04..2e90ae454 100644
 --- a/scripts/lib/bundled-plugin-dependency-links.mjs
