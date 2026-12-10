@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
 
-FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS runtime-node
+FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS runtime-node
 
 # Tailscale runs inside this container, next to the Gateway; only its two
 # binaries are taken from the official image. Dependabot tracks this pin.
@@ -15,7 +15,7 @@ FROM ghcr.io/openclaw/openclaw:2026.11.11@sha256:e95d5738f09fb8b84f3be0d2622325d
 FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
 # Node 25 and later no longer bundle Corepack, which pnpm comes from here, so
 # the build installs a pinned release of it.
-FROM node:26.13.1-trixie@sha256:f8e5d4bb28fa55c74f1345166a082a10b7c68f22304350c1ce0d18358ae94996 AS openclaw-source
+FROM node:26.14.0-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a AS openclaw-source
 WORKDIR /app
 ENV GIT_COMMIT=a257c0f4d6bcc313d116427963d884add5aad17f \
     OPENCLAW_RUN_NODE_SKIP_DTS_BUILD=1 \
