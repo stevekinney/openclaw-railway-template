@@ -8,7 +8,7 @@ FROM tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff2
 
 # The release supplies the base image and existing plugin selection. Its
 # dist/extensions also holds shared node_modules; only package directories are plugins.
-FROM ghcr.io/openclaw/openclaw:2026.11.11@sha256:e95d5738f09fb8b84f3be0d2622325d4cbf8ff6bfbb0ff5b737bb3a6bb969fa6 AS openclaw-release
+FROM ghcr.io/openclaw/openclaw:2026.12.7@sha256:130ce30aa55de9bd93d766fdfe6a11fc551515c5fd138a1cf2812f668e374cb0 AS openclaw-release
 
 # Rebuild the pinned release with the reviewed cold-capture engine fix. Keep the
 # patch tied to this source revision; an upstream upgrade must revalidate it.
