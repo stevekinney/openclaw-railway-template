@@ -12,7 +12,7 @@ FROM ghcr.io/openclaw/openclaw:2026.11.11@sha256:e95d5738f09fb8b84f3be0d2622325d
 
 # Rebuild the pinned release with the reviewed cold-capture engine fix. Keep the
 # patch tied to this source revision; an upstream upgrade must revalidate it.
-FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS bun
 # Node 25 and later no longer bundle Corepack, which pnpm comes from here, so
 # the build installs a pinned release of it.
 FROM node:26.13.1-trixie@sha256:f8e5d4bb28fa55c74f1345166a082a10b7c68f22304350c1ce0d18358ae94996 AS openclaw-source
